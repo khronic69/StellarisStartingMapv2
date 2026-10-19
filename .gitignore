@@ -1,0 +1,6 @@
+# Local build products. Rebuild with build.sh or win/build.sh.
+/startmap
+/win/out/
+*.o
+*.dylib
+.DS_Store
