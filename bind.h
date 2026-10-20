@@ -53,12 +53,32 @@ typedef struct StartmapBind {
     uint32_t id_mask;
     int have_neighbors;
     int have_fallen_pin;
+    // Hyperlane-count checks that load a galactic object by id. A removed star
+    // leaves a null there. A miss leaves the count at 0 and deletes stay off.
+    void *hole_site[4];
+    void *hole_skip[4];
+    void *hole_next[4];
+    int hole_reg[4];
+    int hole_count;
+    // The matrix walk reads one more field. Both branches use the object, so a
+    // null writes the skipped slot and leaves the iteration.
+    void *slot_site[4];
+    void *slot_step[4];
+    void *slot_back[4];
+    int slot_obj[4];
+    int slot_idx[4];
+    int slot_out[4];
+    int slot_val[4];
+    uint32_t slot_load[4];
+    int slot_uxtw[4];
+    int slot_count;
 } StartmapBind;
 
 extern StartmapBind g_bind;
 
 int startmap_bind_file(const char *path, uintptr_t slide, const char *skip, StartmapBind *out);
 const char *startmap_bind_reason(void);
+int startmap_arm_delete_guard(void);
 
 void cheat_log(const char *text);
 void *cheat_hook(void *site, void *replacement);

@@ -64,6 +64,7 @@ static int g_fe_can_resume;
 static pid_t g_recalc_pid = -1;
 static int g_recalc_gen_seen = -1;
 static FrameFn g_frame;
+static int g_holes_on;
 
 static void *galactic_from_id(uint32_t id) {
     if (id == 0) {
@@ -1578,6 +1579,10 @@ static void offer_start_pick(int *homes, int empire_count, void *meta, int previ
             refresh_star_lanes(object);
         }
     }
+    if (star_deletes > 0 && !g_holes_on) {
+        cheat_log("start star delete guard stayed off");
+        star_deletes = 0;
+    }
     for (int index = 0; index < star_deletes; index++) {
         for (int later = index + 1; later < star_deletes; later++) {
             if (star_delete[later] > star_delete[index]) {
@@ -1783,7 +1788,20 @@ extern "C" int startmap_install_hooks(void) {
     g_find_suitable = (FindSuitableFn)cheat_hook(g_bind.find_suitable, (void *)cheat_find_suitable);
     g_frame = (FrameFn)cheat_hook(g_bind.frame, (void *)cheat_frame);
     clear_fallen_overrides();
-    return g_reorder && g_static_empires && g_fallen && g_find_suitable && g_frame;
+    if (!g_reorder || !g_static_empires || !g_fallen || !g_find_suitable || !g_frame) {
+        return 0;
+    }
+    int guard = startmap_arm_delete_guard();
+    if (guard > 0) {
+        g_holes_on = 1;
+        char line[80];
+        snprintf(line, sizeof(line), "start star delete guard %d", guard);
+        cheat_log(line);
+    } else {
+        g_holes_on = 0;
+        cheat_log("start star delete guard stayed off");
+    }
+    return 1;
 }
 
 extern "C" void startmap_hooks_ready(void) {

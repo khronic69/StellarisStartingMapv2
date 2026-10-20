@@ -387,6 +387,57 @@ static int is_ldr_x(uint32_t w, int *rt, int *rn, int *imm) {
     return 1;
 }
 
+// 0 is lsl #3, 1 is uxtw #3, 2 is lsl #0 (the index is already a byte offset).
+static int is_ldr_x_idx(uint32_t w, int *rt, int *rn, int *rm, int *form) {
+    uint32_t top = w & 0xFFE0FC00;
+    if (top == 0xF8607800) {
+        *form = 0;
+    } else if (top == 0xF8605800) {
+        *form = 1;
+    } else if (top == 0xF8606800) {
+        *form = 2;
+    } else {
+        return 0;
+    }
+    *rt = (int)(w & 31);
+    *rn = (int)((w >> 5) & 31);
+    *rm = (int)((w >> 16) & 31);
+    return 1;
+}
+
+static int is_str_x_idx(uint32_t w, int *rt, int *rn, int *rm, int *uxtw) {
+    if ((w & 0xFFE00000) != 0xF8200000) {
+        return 0;
+    }
+    uint32_t mid = (w >> 10) & 0x3f;
+    if (mid == 0x1E) {
+        *uxtw = 0;
+    } else if (mid == 0x16) {
+        *uxtw = 1;
+    } else {
+        return 0;
+    }
+    *rt = (int)(w & 31);
+    *rn = (int)((w >> 5) & 31);
+    *rm = (int)((w >> 16) & 31);
+    return 1;
+}
+
+static int is_cb_imm(uint32_t w, int *sf, int *nz, int *rt, int *byte_off) {
+    if ((w & 0x7E000000) != 0x34000000) {
+        return 0;
+    }
+    *sf = (int)((w >> 31) & 1);
+    *nz = (int)((w >> 24) & 1);
+    *rt = (int)(w & 31);
+    int imm = (int)((w >> 5) & 0x7ffff);
+    if (imm & 0x40000) {
+        imm -= 0x80000;
+    }
+    *byte_off = imm * 4;
+    return 1;
+}
+
 static int is_str_x(uint32_t w, int *rt, int *rn, int *imm) {
     if ((w & 0xFFC00000) != 0xF9000000) {
         return 0;
@@ -1143,6 +1194,189 @@ static void *slide_ptr(uint64_t vm, uintptr_t slide) {
     return (void *)(uintptr_t)(vm + slide);
 }
 
+// A memory operand that uses reg. A write of reg is handled by the caller.
+static int reads_reg(uint32_t w, int reg) {
+    int rt, rn, rm, imm, form;
+    if (is_ldr_w(w, &rt, &rn, &imm) && rn == reg) {
+        return 1;
+    }
+    if (is_ldr_x(w, &rt, &rn, &imm) && rn == reg) {
+        return 1;
+    }
+    if (is_ldr_x_idx(w, &rt, &rn, &rm, &form) && (rn == reg || rm == reg)) {
+        return 1;
+    }
+    if (is_str_x(w, &rt, &rn, &imm) && (rn == reg || rt == reg)) {
+        return 1;
+    }
+    int uxtw = 0;
+    if (is_str_x_idx(w, &rt, &rn, &rm, &uxtw) && (rn == reg || rm == reg || rt == reg)) {
+        return 1;
+    }
+    int rd, src, add_imm;
+    if (decode_add_imm(w, &rd, &src, &add_imm) && src == reg) {
+        return 1;
+    }
+    int ard, arn;
+    if (is_and_mask(w, 0xffffffULL, &ard, &arn) && arn == reg) {
+        return 1;
+    }
+    return 0;
+}
+
+// The other branch of a matrix compare still uses the object. A null cannot take it.
+static int uses_base(const Image *image, uint64_t pc, int reg) {
+    if (reg < 0 || reg > 30) {
+        return 0;
+    }
+    for (int i = 0; i < 40; i++) {
+        uint32_t w = 0;
+        if (!insn_at(image, pc + (uint64_t)i * 4, &w)) {
+            return 0;
+        }
+        if (reads_reg(w, reg)) {
+            return 1;
+        }
+        if (writes_reg(w, reg)) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// Nonzero matrix field: load the id, mask it, store the skipped slot, then step.
+// Mac stores a loaded sentinel. An immediate zero is the other form of the same clear.
+static int clear_slot(const Image *image, uint64_t landing, int obj, int idx, int id_off, int *out_reg,
+                      int *val_reg, uint32_t *load_word, uint64_t *step) {
+    uint32_t w[6];
+    for (int i = 0; i < 6; i++) {
+        if (!insn_at(image, landing + (uint64_t)i * 4, &w[i])) {
+            return 0;
+        }
+    }
+    int rt, rn, imm;
+    if (!is_ldr_w(w[0], &rt, &rn, &imm) || rn != obj || imm != id_off) {
+        return 0;
+    }
+    int ard, arn;
+    if (!is_and_mask(w[1], 0xffffffULL, &ard, &arn) || arn != rt) {
+        return 0;
+    }
+    int at = 2;
+    uint32_t copied = 0;
+    int val = 31;
+    int lrt = 0, lrn = 0, limm = 0;
+    if (is_ldr_x(w[2], &lrt, &lrn, &limm) && limm == 0 && lrt != 31 && lrn != obj) {
+        copied = w[2];
+        val = lrt;
+        at = 3;
+    }
+    int srt, srn, srm, suxtw;
+    if (!is_str_x_idx(w[at], &srt, &srn, &srm, &suxtw) || srt != val || srm != ard) {
+        return 0;
+    }
+    int rd, src, add_imm;
+    if (!decode_add_imm(w[at + 1], &rd, &src, &add_imm) || rd != idx || src != idx || add_imm != 1) {
+        return 0;
+    }
+    if (srn == obj || srn == idx || srn > 30) {
+        return 0;
+    }
+    if (val != 31 && (val == idx || val == srn)) {
+        return 0;
+    }
+    *out_reg = srn;
+    *val_reg = val;
+    *load_word = copied;
+    *step = landing + (uint64_t)(at + 1) * 4;
+    return 1;
+}
+
+// Scan .text for the walks that fault on a removed star. A miss leaves the
+// counts at 0. It does not fail the bind.
+static void find_delete_holes(const Image *image, int count_off, int id_off, uintptr_t slide, StartmapBind *out) {
+    out->hole_count = 0;
+    out->slot_count = 0;
+    if (!image || !image->text || count_off <= 0 || id_off <= 0 || count_off > 0x2000 || id_off > 0x200) {
+        return;
+    }
+    int holes = 0;
+    int slots = 0;
+    uint64_t end = image->text_vm + image->text_size;
+    for (uint64_t pc = image->text_vm; pc + 12 <= end; pc += 4) {
+        uint32_t load = 0, field = 0, branch = 0;
+        if (!insn_at(image, pc, &load) || !insn_at(image, pc + 4, &field) || !insn_at(image, pc + 8, &branch)) {
+            break;
+        }
+        int obj, base, idx, form;
+        if (!is_ldr_x_idx(load, &obj, &base, &idx, &form) || obj > 30) {
+            continue;
+        }
+        int frt, frn, fimm;
+        if (!is_ldr_w(field, &frt, &frn, &fimm) || frn != obj || frt > 30 || fimm <= 0) {
+            continue;
+        }
+        int sf, nz, brt, boff;
+        if (!is_cb_imm(branch, &sf, &nz, &brt, &boff) || sf != 0 || brt != frt) {
+            continue;
+        }
+        uint64_t taken = pc + 8 + (int64_t)boff;
+        uint64_t fall = pc + 12;
+        if (taken == fall) {
+            continue;
+        }
+        if (fimm == count_off) {
+            if (holes < 4) {
+                uint64_t skip = nz ? fall : taken;
+                out->hole_site[holes] = slide_ptr(pc, slide);
+                out->hole_next[holes] = slide_ptr(pc + 4, slide);
+                out->hole_skip[holes] = slide_ptr(skip, slide);
+                out->hole_reg[holes] = obj;
+            }
+            holes++;
+            continue;
+        }
+        if (form == 2 || idx > 30 || idx == obj || fimm > 0x2000) {
+            continue;
+        }
+        int out_reg = -1, val_reg = -1;
+        uint32_t copied = 0;
+        uint64_t step = 0;
+        int clear_taken = clear_slot(image, taken, obj, idx, id_off, &out_reg, &val_reg, &copied, &step);
+        int ot = -1, vt = -1;
+        uint32_t ct = 0;
+        uint64_t st = 0;
+        int clear_fall = clear_slot(image, fall, obj, idx, id_off, &ot, &vt, &ct, &st);
+        if (clear_taken == clear_fall) {
+            continue;
+        }
+        uint64_t other = clear_taken ? fall : taken;
+        if (!clear_taken) {
+            out_reg = ot;
+            val_reg = vt;
+            copied = ct;
+            step = st;
+        }
+        if (!uses_base(image, other, obj)) {
+            continue;
+        }
+        if (slots < 4) {
+            out->slot_site[slots] = slide_ptr(pc, slide);
+            out->slot_back[slots] = slide_ptr(pc + 4, slide);
+            out->slot_step[slots] = slide_ptr(step, slide);
+            out->slot_obj[slots] = obj;
+            out->slot_idx[slots] = idx;
+            out->slot_out[slots] = out_reg;
+            out->slot_val[slots] = val_reg;
+            out->slot_load[slots] = copied;
+            out->slot_uxtw[slots] = form;
+        }
+        slots++;
+    }
+    out->hole_count = holes > 0 && holes <= 4 ? holes : 0;
+    out->slot_count = slots > 0 && slots <= 4 ? slots : 0;
+}
+
 int startmap_bind_file(const char *path, uintptr_t slide, const char *skip, StartmapBind *out) {
     memset(out, 0, sizeof(*out));
     set_reason("not bound");
@@ -1290,6 +1524,11 @@ int startmap_bind_file(const char *path, uintptr_t slide, const char *skip, Star
             snprintf(g_reason, sizeof(g_reason), "%s prologue unsafe", site_names[i]);
             ok = 0;
         }
+    }
+
+    if (ok) {
+        // Count word of the hyperlane CPdxArray. The id displacement is the one AddHyperlane uses.
+        find_delete_holes(&image, hyper + 0x14, obj_id, slide, out);
     }
 
     free(add_words);
@@ -1445,6 +1684,203 @@ int startmap_hooks_seal(void) {
     return 1;
 }
 
+static int enc_b(void *at, void *target, uint32_t *out) {
+    intptr_t delta = (intptr_t)target - (intptr_t)at;
+    if (delta & 3) {
+        return 0;
+    }
+    if (delta > 0x7fffffc || delta < -(intptr_t)0x8000000) {
+        return 0;
+    }
+    *out = 0x14000000u | ((uint32_t)(delta >> 2) & 0x03ffffffu);
+    return 1;
+}
+
+static uint32_t enc_cbz64(int rt, int byte_off) {
+    uint32_t imm = ((uint32_t)(byte_off >> 2)) & 0x7ffffu;
+    return 0xB4000000u | (imm << 5) | (uint32_t)(rt & 31);
+}
+
+static uint32_t enc_str_idx(int rt, int rn, int rm, int uxtw) {
+    uint32_t base = uxtw ? 0xF8205800u : 0xF8207800u;
+    return base | ((uint32_t)(rm & 31) << 16) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rt & 31);
+}
+
+// A fixed page near the site. vm_allocate fails when the address is already mapped.
+static void *alloc_near(void *anchor, vm_size_t page) {
+    uintptr_t origin = (uintptr_t)anchor & ~((uintptr_t)page - 1);
+    const uintptr_t span = 0x4000000;
+    for (uintptr_t dist = page; dist < span; dist += page) {
+        uintptr_t cand[2];
+        cand[0] = dist <= origin ? origin - dist : 0;
+        cand[1] = origin + dist;
+        for (int i = 0; i < 2; i++) {
+            if (cand[i] < page) {
+                continue;
+            }
+            vm_address_t got = (vm_address_t)cand[i];
+            if (vm_allocate(mach_task_self(), &got, page, 0) != KERN_SUCCESS) {
+                continue;
+            }
+            if (got != (vm_address_t)cand[i]) {
+                vm_deallocate(mach_task_self(), got, page);
+                continue;
+            }
+            return (void *)got;
+        }
+    }
+    return NULL;
+}
+
+static int patch_branch(void *site, void *target, uint32_t *saved) {
+    uint32_t word = 0;
+    memcpy(&word, site, 4);
+    uint32_t branch = 0;
+    if (!enc_b(site, target, &branch)) {
+        return 0;
+    }
+    if (!protect_write(site, 4)) {
+        return 0;
+    }
+    memcpy(site, &branch, 4);
+    protect_execute(site, 4);
+    *saved = word;
+    return 1;
+}
+
+static void restore_word(void *site, uint32_t word) {
+    if (!protect_write(site, 4)) {
+        return;
+    }
+    memcpy(site, &word, 4);
+    protect_execute(site, 4);
+}
+
+// The site is one instruction, so the patch is a 4-byte branch. CBZ cannot
+// reach the game landing from here, so the stub branches locally and then
+// uses a long branch. A miss restores every site already written.
+static int write_lane_stub(uint32_t *stub, void *site, int reg, void *next, void *skip) {
+    uint32_t orig = 0;
+    memcpy(&orig, site, 4);
+    stub[0] = orig;
+    stub[1] = enc_cbz64(reg, 8);
+    if (!enc_b(stub + 2, next, &stub[2]) || !enc_b(stub + 3, skip, &stub[3])) {
+        return 0;
+    }
+    return 1;
+}
+
+static int write_slot_stub(uint32_t *stub, void *site, int obj, int idx, int out_reg, int val, int uxtw,
+                           uint32_t load, void *back, void *step) {
+    uint32_t orig = 0;
+    memcpy(&orig, site, 4);
+    stub[0] = orig;
+    stub[1] = enc_cbz64(obj, 8);
+    if (!enc_b(stub + 2, back, &stub[2])) {
+        return 0;
+    }
+    int n = 3;
+    if (load) {
+        stub[n++] = load;
+    }
+    stub[n++] = enc_str_idx(val, out_reg, idx, uxtw);
+    if (!enc_b(stub + n, step, &stub[n])) {
+        return 0;
+    }
+    return (n + 1) * 4;
+}
+
+int startmap_arm_delete_guard(void) {
+    int holes = g_bind.hole_count;
+    int slots = g_bind.slot_count;
+    if (holes <= 0 || slots <= 0 || holes > 4 || slots > 4) {
+        return 0;
+    }
+    for (int i = 0; i < holes; i++) {
+        if (!g_bind.hole_site[i] || !g_bind.hole_next[i] || !g_bind.hole_skip[i] || g_bind.hole_reg[i] > 30) {
+            return 0;
+        }
+    }
+    for (int i = 0; i < slots; i++) {
+        if (!g_bind.slot_site[i] || !g_bind.slot_back[i] || !g_bind.slot_step[i]) {
+            return 0;
+        }
+        if (g_bind.slot_uxtw[i] != 0 && g_bind.slot_uxtw[i] != 1) {
+            return 0;
+        }
+    }
+    vm_size_t page_size = 0;
+    host_page_size(mach_host_self(), &page_size);
+    if (page_size < 4096) {
+        page_size = 16384;
+    }
+    uint8_t *page = (uint8_t *)alloc_near(g_bind.hole_site[0], page_size);
+    if (!page) {
+        return 0;
+    }
+    uint8_t *cursor = page;
+    uint8_t *lane_at[4];
+    uint8_t *slot_at[4];
+    int ready = 1;
+    for (int i = 0; ready && i < holes; i++) {
+        if (cursor + 16 > page + page_size) {
+            ready = 0;
+            break;
+        }
+        lane_at[i] = cursor;
+        ready = write_lane_stub((uint32_t *)cursor, g_bind.hole_site[i], g_bind.hole_reg[i], g_bind.hole_next[i],
+                                g_bind.hole_skip[i]);
+        cursor += 16;
+    }
+    for (int i = 0; ready && i < slots; i++) {
+        int bytes = g_bind.slot_load[i] ? 24 : 20;
+        if (cursor + bytes > page + page_size) {
+            ready = 0;
+            break;
+        }
+        slot_at[i] = cursor;
+        int wrote = write_slot_stub((uint32_t *)cursor, g_bind.slot_site[i], g_bind.slot_obj[i], g_bind.slot_idx[i],
+                                    g_bind.slot_out[i], g_bind.slot_val[i], g_bind.slot_uxtw[i], g_bind.slot_load[i],
+                                    g_bind.slot_back[i], g_bind.slot_step[i]);
+        ready = wrote == bytes;
+        cursor += bytes;
+    }
+    if (!ready ||
+        vm_protect(mach_task_self(), (vm_address_t)page, page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        vm_deallocate(mach_task_self(), (vm_address_t)page, page_size);
+        return 0;
+    }
+    sys_icache_invalidate((char *)page, (size_t)(cursor - page));
+
+    uint32_t saved_lane[4];
+    uint32_t saved_slot[4];
+    int patched_lanes = 0;
+    int patched_slots = 0;
+    for (int i = 0; i < holes; i++) {
+        if (!patch_branch(g_bind.hole_site[i], lane_at[i], &saved_lane[i])) {
+            goto undo;
+        }
+        patched_lanes++;
+    }
+    for (int i = 0; i < slots; i++) {
+        if (!patch_branch(g_bind.slot_site[i], slot_at[i], &saved_slot[i])) {
+            goto undo;
+        }
+        patched_slots++;
+    }
+    return holes + slots;
+
+undo:
+    for (int i = 0; i < patched_lanes; i++) {
+        restore_word(g_bind.hole_site[i], saved_lane[i]);
+    }
+    for (int i = 0; i < patched_slots; i++) {
+        restore_word(g_bind.slot_site[i], saved_slot[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)page, page_size);
+    return 0;
+}
+
 static const char *game_path(uintptr_t *slide) {
     uint32_t count = _dyld_image_count();
     for (uint32_t index = 0; index < count; index++) {
@@ -1567,6 +2003,30 @@ int main(int argc, char **argv) {
     bad += expect_off("array_count", bind.array_count, 0x14);
     bad += expect_ptr("planet_lists_fn", bind.grow_planet_lists, 0x1005d8fdc);
     bad += expect_off("planet_lists", bind.planet_lists, 0x18);
+    bad += expect_off("hole_count", bind.hole_count, 2);
+    bad += expect_ptr("hole0", bind.hole_site[0], 0x100577018);
+    bad += expect_ptr("hole0_skip", bind.hole_skip[0], 0x100577008);
+    bad += expect_ptr("hole0_next", bind.hole_next[0], 0x10057701c);
+    bad += expect_off("hole0_reg", bind.hole_reg[0], 8);
+    bad += expect_ptr("hole1", bind.hole_site[1], 0x100578128);
+    bad += expect_ptr("hole1_skip", bind.hole_skip[1], 0x100578114);
+    bad += expect_ptr("hole1_next", bind.hole_next[1], 0x10057812c);
+    bad += expect_off("hole1_reg", bind.hole_reg[1], 1);
+    bad += expect_off("slot_count", bind.slot_count, 1);
+    bad += expect_ptr("slot0", bind.slot_site[0], 0x1005777f8);
+    bad += expect_ptr("slot0_step", bind.slot_step[0], 0x1005777e8);
+    bad += expect_ptr("slot0_back", bind.slot_back[0], 0x1005777fc);
+    bad += expect_off("slot0_obj", bind.slot_obj[0], 24);
+    bad += expect_off("slot0_idx", bind.slot_idx[0], 25);
+    bad += expect_off("slot0_out", bind.slot_out[0], 19);
+    bad += expect_off("slot0_val", bind.slot_val[0], 10);
+    bad += expect_off("slot0_uxtw", bind.slot_uxtw[0], 0);
+    if (bind.slot_load[0] == 0) {
+        printf("FAIL slot_load 0\n");
+        bad++;
+    } else {
+        printf("ok slot_load %x\n", bind.slot_load[0]);
+    }
     if (bind.id_mask != 0xffffff || !bind.have_neighbors || !bind.have_fallen_pin || bind.yield_got) {
         printf("FAIL flags mask %x neighbors %d pin %d yield %p\n", bind.id_mask, bind.have_neighbors,
                bind.have_fallen_pin, bind.yield_got);

@@ -1,6 +1,6 @@
 # Deleting a default star
 
-Read this before editing the Windows delete path in `win/galaxy.c` or the hole finders in `win/bind.c`. Mac still splices neighbor ids in `unlink_neighbors`. That is not this crash. Do not guess the Mac neighbor offset `0x1168` on Windows.
+Read this before editing the delete path. Windows lives in `win/galaxy.c` and `win/bind.c`. Mac lives in `galaxy.mm` and `bind.c`. Mac still splices neighbor ids in `unlink_neighbors`. That splice is not this crash, and the Mac guard does not change it. Do not guess the Mac neighbor offset `0x1168` on Windows.
 
 ## What the player hits
 
@@ -76,3 +76,29 @@ Quit Stellaris and install the DLL. Then:
 - One new game that deletes nothing. It should still load, and the guard line is still written at startup.
 - One new game that adds a star and homes on it. That is the planet-list path, not this one. It should still log `start planet lists`.
 - If Play dies again, the faulting RVA is the next consumer of the same null. Say which field it read. Do not turn the delete back on by ignoring a missed signature.
+
+## What Mac does
+
+Same hole, clang shapes. The hyperlane count is not at `+0x59C`. The hyperlane `CPdxArray` on this binary is at object `+0x580`, and the count word is the proved `CPdxArray` displacement `+0x14`, so the load is `[object+0x594]`. The matrix field is not assumed to be `+0x5BC`. The clear proves which field it is. On this binary that load is `[object+0x5B4]`. Neither number is written into the dylib. The finder is given the recovered hyperlane count displacement and the recovered object id.
+
+A lane hit is an indexed `ldr x` (scaled `lsl #3`, `uxtw #3`, or pre-scaled `lsl #0`), the next instruction a 32-bit load of the count word from that object, and the next a 32-bit `cbz`/`cbnz` of that word. The zero landing is the branch target for `cbz`, or the instruction after the branch for `cbnz`. The live path resumes at the count load. Patch the index load only.
+
+A slot hit is the same index load in `lsl #3` or `uxtw #3` form, then a 32-bit load of some other positive field, then a 32-bit `cbz`/`cbnz` of that word. One landing is the clear: load the object id, `and` with `0xffffff`, then either `str xzr` or a plain `ldr` of a sentinel plus `str` of that register, scaled by the masked id, then `add` of the index register by 1. The other landing must read the object within 40 instructions before writing that register. A null takes neither of the game's branches. The stub copies the sentinel load (Mac does not store an immediate 0 here) and writes `output[index]`, then branches to the `add`. The index is the missing id.
+
+On this binary the strict scan is three sites, and only three. Checker expectations live in the Mac `STARTMAP_BINDCHECK` main. They are not compiled into the dylib.
+
+| Site | Object | Zero or step landing | Live resume |
+| --- | --- | --- | --- |
+| `0x100577018` | x8 | `0x100577008` | `0x10057701c` |
+| `0x100578128` | x1 | `0x100578114` | `0x10057812c` |
+| `0x1005777f8` | x24, index x25, output x19 | step `0x1005777e8` | `0x1005777fc` |
+
+`0x100577018` is inside `BuildHyperlaneDistances`. The index is already a byte offset (`lsl #0`). `0x100578128` is the worker `operator()`. Clang kept that as one function. MSVC split a second copy, which is why Windows logs `start star delete guard 4` and Mac logs `start star delete guard 3`. `0x1005777f8` is inside `CreateDistanceToBypassCache`. The sentinel is `ldr x10, [x28]`.
+
+Do not patch the `madd` plus `ldr` of a `0x18`-stride record that then loads `+0x594`. Those are AStar node walks. They compare against a live source object and are not this id-indexed pointer array. On this binary they sit at `0x1005787a4`, `0x100b308d8`, `0x100b31024`, `0x100b35bf0`, `0x10192160c`, and `0x101bda680`.
+
+More than four strict lane matches, or a missing clear, leaves that count at 0. The bind still returns ok. `startmap_arm_delete_guard` allocates one page within 64MB of the first site (`b` reaches ±128MB; `cbz` does not, so the stub branches locally and then uses `b`). It patches each site with a 4-byte `b`. If a patch fails, the sites already written are restored and the page is freed. `g_holes_on` is set only when every lane site and the slot site patched. Otherwise the log is `start star delete guard stayed off` and `star_deletes` is cleared. The game keeps the star.
+
+`delete_listed_star` is unchanged when the guard is on. Do not hardcode these VAs, `0x5B4`, or `0x1168` in the dylib. Do not shrink planet lists. Do not call `UpdateDatabaseArrays` or `GenerateGalacticMap`.
+
+Mac test, after quitting Stellaris: `python3 mac/install.py --build-only`. Then one new game that deletes one original star and presses Play. The log should contain `start star delete guard 3` and `start star delete N`, and the galaxy should finish loading. One new game that deletes nothing should still load. The guard line is written at startup either way.
