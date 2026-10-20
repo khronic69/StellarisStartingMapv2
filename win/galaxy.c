@@ -12,12 +12,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define STARTMAP_NOINLINE __declspec(noinline)
+#else
+#define STARTMAP_NOINLINE __attribute__((noinline))
+#endif
+
 typedef void (*ReorderFn)(unsigned, int *, int, void *, void *);
 typedef void (*StaticFn)(void *, void *, void *);
 typedef int (*HumanFn)(void);
 typedef void (*AddLaneFn)(void *, void *);
 typedef void (*RemoveLaneFn)(void *, uint32_t *);
 typedef void *(*CoordFn)(void *);
+typedef void *(*CreateStarFn)(void *, void *, void *);
+typedef void *(*ArrayNewFn)(size_t);
+typedef void (*ArrayFreeFn)(void *);
 
 static HMODULE g_dll;
 static wchar_t g_log_path[MAX_PATH];
@@ -67,9 +77,13 @@ static int callable(const void *ptr) {
 }
 
 static uint8_t *current_peb(void) {
+#if defined(_MSC_VER)
+    return (uint8_t *)__readgsqword(0x60);
+#else
     uint8_t *peb = NULL;
     __asm__ __volatile__("mov %%gs:0x60, %0" : "=r"(peb));
     return peb;
+#endif
 }
 
 static int copy_unicode(const uint8_t *uni, wchar_t *out, int cap) {
@@ -302,11 +316,19 @@ static void apply_lanes(uint32_t *ids, int system_count, const MapEdge *list, in
         if (removing) {
             if (lane_has(left, right_id)) remove(left, &right_id);
             if (lane_has(right, left_id)) remove(right, &left_id);
-            log_fmt("start lane remove %d %d", from, to, 0);
+            if (lane_has(left, right_id) || lane_has(right, left_id)) {
+                log_fmt("start lane remove missed %d %d", from, to, 0);
+            } else {
+                log_fmt("start lane remove %d %d", from, to, 0);
+            }
         } else {
             if (!lane_has(left, right_id)) add(left, right);
             if (!lane_has(right, left_id)) add(right, left);
-            log_fmt("start lane add %d %d", from, to, 0);
+            if (!lane_has(left, right_id) || !lane_has(right, left_id)) {
+                log_fmt("start lane missing %d %d", from, to, 0);
+            } else {
+                log_fmt("start lane add %d %d", from, to, 0);
+            }
         }
     }
 }
@@ -409,6 +431,154 @@ static long long round_ll(double value) {
         return (long long)(value + 0.5);
     }
     return (long long)(value - 0.5);
+}
+
+static int64_t clamp_fixed(int64_t value) {
+    const int64_t limit = 0x2FAF080LL;
+    if (value > limit) {
+        return limit;
+    }
+    if (value < -limit) {
+        return -limit;
+    }
+    return value;
+}
+
+// The generator writes the galaxy position on the object, and lanes read it back
+// through the coordinate call. Both are set. The flag stays on the object field.
+static void write_coord(void *object, int64_t x, int64_t y) {
+    x = clamp_fixed(x);
+    y = clamp_fixed(y);
+    if (g_bind.coord_at >= 0x100 && g_bind.coord_at <= 0x800) {
+        uint8_t *embedded = (uint8_t *)object + g_bind.coord_at;
+        *(int32_t *)(embedded + 0x20) = -1;
+        *(int64_t *)(embedded + (size_t)g_bind.coord_x) = x;
+        *(int64_t *)(embedded + (size_t)g_bind.coord_y) = y;
+    }
+    if (g_bind.coord_slot < 8 || (g_bind.coord_slot % 8) != 0) {
+        return;
+    }
+    uint8_t *sub = (uint8_t *)object + g_bind.coord_disp;
+    void **vtable = *(void ***)sub;
+    if (!plausible(vtable)) {
+        return;
+    }
+    CoordFn get = (CoordFn)vtable[g_bind.coord_slot / 8];
+    if (!callable((void *)get)) {
+        return;
+    }
+    void *pos = get(sub);
+    if (!plausible(pos)) {
+        return;
+    }
+    *(int64_t *)((uint8_t *)pos + g_bind.coord_x) = x;
+    *(int64_t *)((uint8_t *)pos + g_bind.coord_y) = y;
+}
+
+// The system list is ids, four bytes each. Growing uses the same allocator the
+// game's array uses. The helper pointer at the front of the array stays put.
+static int append_system_id(void *game, uint32_t id) {
+    uint8_t *array = (uint8_t *)game + g_bind.system_array;
+    int32_t count = *(int32_t *)(array + g_bind.array_count);
+    int32_t cap = *(int32_t *)(array + g_bind.array_cap);
+    uint32_t *data = *(uint32_t **)(array + g_bind.array_data);
+    if (count < 0 || count > 4096 || cap < count || cap > 8192) {
+        return -1;
+    }
+    if (count < cap) {
+        if (!plausible(data)) {
+            return -1;
+        }
+        data[count] = id;
+        *(int32_t *)(array + g_bind.array_count) = count + 1;
+        return count;
+    }
+    int32_t next = cap < 8 ? 8 : cap + cap / 2;
+    if (next < count + 1) {
+        next = count + 1;
+    }
+    if (next > 8192 || !callable(g_bind.array_new) || !callable(g_bind.array_free)) {
+        return -1;
+    }
+    ArrayNewFn array_new = (ArrayNewFn)g_bind.array_new;
+    ArrayFreeFn array_free = (ArrayFreeFn)g_bind.array_free;
+    uint32_t *fresh = (uint32_t *)array_new((size_t)next * sizeof(uint32_t));
+    if (!plausible(fresh)) {
+        return -1;
+    }
+    if (count > 0) {
+        if (!plausible(data)) {
+            array_free(fresh);
+            return -1;
+        }
+        memcpy(fresh, data, (size_t)count * sizeof(uint32_t));
+        array_free(data);
+    }
+    fresh[count] = id;
+    *(uint32_t **)(array + g_bind.array_data) = fresh;
+    *(int32_t *)(array + g_bind.array_cap) = next;
+    *(int32_t *)(array + g_bind.array_count) = count + 1;
+    return count;
+}
+
+static void *copy_star_class(void *game) {
+    int32_t count = *(int32_t *)((uint8_t *)game + g_bind.system_array + g_bind.array_count);
+    uint32_t *ids = *(uint32_t **)((uint8_t *)game + g_bind.system_array + g_bind.array_data);
+    if (!plausible(ids) || count < 1 || count > 4096 || g_bind.star_class < 0x80) {
+        return NULL;
+    }
+    for (int index = 0; index < count; index++) {
+        void *object = galactic_from_id(ids[index]);
+        if (!object) {
+            continue;
+        }
+        void *candidate = *(void **)((uint8_t *)object + g_bind.star_class);
+        if (plausible(candidate)) {
+            return candidate;
+        }
+    }
+    return NULL;
+}
+
+// CreateNewStar does not put the new id on the system list. Append does that.
+// An empty name is what the game's own spawn path passes this call.
+static int create_added_star(void *game, int64_t x, int64_t y) {
+    if (!g_bind.have_create || !callable(g_bind.create_star) || !plausible(g_bind.name_header) ||
+        !plausible(g_bind.name_tail)) {
+        return -1;
+    }
+    void *star_class = copy_star_class(game);
+    if (!star_class) {
+        return -1;
+    }
+    uint8_t storage[0x90];
+    uint8_t *name = (uint8_t *)(((uintptr_t)storage + 15) & ~(uintptr_t)15);
+    memset(name, 0, 0x80);
+    *(void **)(name + 0x00) = g_bind.name_header;
+    *(uint64_t *)(name + 0x30) = 0xF;
+    *(void **)(name + 0x40) = g_bind.name_tail;
+    CreateStarFn create = (CreateStarFn)g_bind.create_star;
+    void *object = create(game, name, star_class);
+    if (!plausible(object)) {
+        return -1;
+    }
+    uint32_t id = *(uint32_t *)((uint8_t *)object + g_bind.object_id);
+    if (id == 0 || (id & g_bind.id_mask) == g_bind.id_mask || galactic_from_id(id) != object) {
+        return -1;
+    }
+    int32_t count = *(int32_t *)((uint8_t *)game + g_bind.system_array + g_bind.array_count);
+    uint32_t *ids = *(uint32_t **)((uint8_t *)game + g_bind.system_array + g_bind.array_data);
+    if (count < 0 || count > 4096 || (count > 0 && !plausible(ids))) {
+        return -1;
+    }
+    for (int index = 0; index < count; index++) {
+        if (ids[index] == id) {
+            write_coord(object, x, y);
+            return index;
+        }
+    }
+    write_coord(object, x, y);
+    return append_system_id(game, id);
 }
 
 static int edge_same(const MapEdge *list, int count, int from, int to) {
@@ -612,40 +782,86 @@ static void offer_map(int *homes, int empire_count) {
             moved++;
         }
     }
+    int *place = (int *)malloc((size_t)model.star_count * sizeof(int));
+    if (place) {
+        for (int index = 0; index < model.star_count; index++) {
+            place[index] = index < model.base_count ? index : -1;
+        }
+    }
     if (moved) {
         log_line("start star move stayed off");
     }
-    if (added) {
+    if (added && (!g_bind.have_create || !place)) {
         log_line("start star add stayed off");
+    } else if (added && !copy_star_class(game)) {
+        log_line("start star add skipped, no class");
+    } else if (added) {
+        for (int index = model.base_count; index < model.star_count; index++) {
+            if (!model.stars[index].added || model.stars[index].deleted) {
+                continue;
+            }
+            int slot = create_added_star(game, (int64_t)round_ll(model.stars[index].x),
+                                         (int64_t)round_ll(model.stars[index].y));
+            if (slot < 0) {
+                log_line("start star add failed");
+                continue;
+            }
+            place[index] = slot;
+            log_fmt("start star add %d", slot, 0, 0);
+        }
     }
 
     MapEdge *lane_add = NULL;
     MapEdge *lane_remove = NULL;
     int add_count = 0, add_cap = 0, remove_count = 0, remove_cap = 0;
+    int kept_new = 0;
+    int bad_lane = 0;
     for (int i = 0; i < model.edge_count; i++) {
         int from = model.edges[i].from;
         int to = model.edges[i].to;
-        if (from < 0 || to < 0 || from >= model.base_count || to >= model.base_count) {
+        if (from < 0 || to < 0 || from >= model.star_count || to >= model.star_count) {
+            bad_lane++;
             continue;
         }
         if (model.stars[from].deleted || model.stars[to].deleted) {
             continue;
         }
+        int from_at = place ? place[from] : (from < model.base_count ? from : -1);
+        int to_at = place ? place[to] : (to < model.base_count ? to : -1);
+        if (from_at < 0 || to_at < 0) {
+            if (from >= model.base_count || to >= model.base_count) {
+                kept_new++;
+            }
+            continue;
+        }
         if (!edge_same(model.original, model.original_count, from, to)) {
-            push_edge(&lane_add, &add_count, &add_cap, from, to);
+            push_edge(&lane_add, &add_count, &add_cap, from_at, to_at);
         }
     }
     for (int i = 0; i < model.original_count; i++) {
         int from = model.original[i].from;
         int to = model.original[i].to;
-        if (from < 0 || to < 0 || from >= model.base_count || to >= model.base_count) {
+        if (from < 0 || to < 0 || from >= model.star_count || to >= model.star_count) {
+            bad_lane++;
             continue;
         }
-        if (from < model.star_count && model.stars[from].deleted) continue;
-        if (to < model.star_count && model.stars[to].deleted) continue;
-        if (!edge_same(model.edges, model.edge_count, from, to)) {
-            push_edge(&lane_remove, &remove_count, &remove_cap, from, to);
+        if (model.stars[from].deleted || model.stars[to].deleted) {
+            continue;
         }
+        int from_at = place ? place[from] : from;
+        int to_at = place ? place[to] : to;
+        if (from_at < 0 || to_at < 0) {
+            continue;
+        }
+        if (!edge_same(model.edges, model.edge_count, from, to)) {
+            push_edge(&lane_remove, &remove_count, &remove_cap, from_at, to_at);
+        }
+    }
+    if (kept_new) {
+        log_fmt("start lane kept, added star %d", kept_new, 0, 0);
+    }
+    if (bad_lane) {
+        log_fmt("start lane skipped %d", bad_lane, 0, 0);
     }
     if ((add_count || remove_count) && !g_bind.have_lanes) {
         log_line("start lanes stayed off");
@@ -708,8 +924,13 @@ static void offer_map(int *homes, int empire_count) {
         int chosen = model.empires[index].home;
         int mapped = -1;
         if (chosen >= model.base_count) {
-            log_line("start home kept, added star");
-            mapped = remap_index(before[index], model.base_count, deleted, deleted_count);
+            int slot = place && chosen < model.star_count ? place[chosen] : -1;
+            if (slot >= 0) {
+                mapped = slot - deleted_count;
+            } else {
+                log_line("start home kept, added star");
+                mapped = remap_index(before[index], model.base_count, deleted, deleted_count);
+            }
         } else {
             mapped = remap_index(chosen, model.base_count, deleted, deleted_count);
         }
@@ -735,6 +956,7 @@ static void offer_map(int *homes, int empire_count) {
     free(lane_remove);
     free(doomed);
     free(deleted);
+    free(place);
     free(model.stars);
     free(model.edges);
     free(model.original);
@@ -742,13 +964,13 @@ static void offer_map(int *homes, int empire_count) {
     free(before);
 }
 
-__attribute__((noinline)) static void hooked_reorder(unsigned mode, int *homes, int count, void *random,
-                                                     void *clusters) {
+STARTMAP_NOINLINE static void hooked_reorder(unsigned mode, int *homes, int count, void *random,
+                                            void *clusters) {
     g_reorder(mode, homes, count, random, clusters);
     offer_map(homes, count);
 }
 
-__attribute__((noinline)) static void hooked_static(void *random, void *meta, void *parts) {
+STARTMAP_NOINLINE static void hooked_static(void *random, void *meta, void *parts) {
     if (!g_shown && plausible(meta)) {
         int *homes = *(int **)((uint8_t *)meta + g_bind.array_data);
         int count = *(int *)((uint8_t *)meta + g_bind.array_count);
@@ -788,7 +1010,15 @@ static void install_hooks(void) {
     log_line("start map ready");
 }
 
+__declspec(dllexport) const char *StellarisStartingMapMod(void) {
+    return "StellarisStartingMap.mod";
+}
+
 __declspec(dllexport) void StartmapInit(void) {
+    static volatile LONG started = 0;
+    if (InterlockedCompareExchange(&started, 1, 0) != 0) {
+        return;
+    }
     g_log_path[0] = 0;
     if (!dll_log_path(g_dll)) {
         wcscpy(g_log_path, L"Z:\\tmp\\stellaris-win.log");

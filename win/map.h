@@ -40,8 +40,8 @@ typedef struct {
     int kept;
 } MapModel;
 
-// Blocks on this thread until Done, Keep, or the window closes.
-// Returns 1 when the window was shown. Close and Keep set model->kept.
+// Blocks on this thread until Play or the window closes.
+// Returns 1 when the window was shown. Closing sets model->kept.
 int startmap_show(MapModel *model);
 
 #ifdef __cplusplus

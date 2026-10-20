@@ -1,5 +1,6 @@
-// Separate window for the Windows map. The loading frame is not a unique shape
-// on this build, so the map does not draw inside the game window.
+// Map editor in a borderless popup owned by the Stellaris window. It covers that
+// window's client area, so it stays on the same screen. A child window is invisible
+// under this build's flip-model swap chain, so the editor is an owned popup.
 // Stored coordinates stay in game space. The view is turned 180 degrees.
 
 #include "map.h"
@@ -46,7 +47,6 @@ static RECT g_empire_btn;
 static RECT g_lane_btn;
 static RECT g_star_btn;
 static RECT g_done_btn;
-static RECT g_keep_btn;
 
 static int point_in(const RECT *rect, int x, int y) {
     return x >= rect->left && x < rect->right && y >= rect->top && y < rect->bottom;
@@ -434,7 +434,10 @@ static void finish(int kept) {
 
 static void layout_window(int width, int height) {
     int header = 36;
-    int bottom = 52;
+    int play_w = 200;
+    int play_h = 48;
+    int margin = 14;
+    int bottom = margin + play_h + 10;
     int gap = 12;
     int legend_w = 384;
     if (width < 1100) {
@@ -459,20 +462,17 @@ static void layout_window(int width, int height) {
     g_legend_rect.right = g_legend_rect.left + legend_w;
     g_legend_rect.bottom = map_top + map_h;
 
-    int keep_w = 148, done_w = 110, stars_w = 118, lanes_w = 118, empires_w = 132;
+    int stars_w = 118, lanes_w = 118, empires_w = 132;
+    int mode_h = 32;
     int mode_gap = 4, group_gap = 16;
     int right = width - 16;
-    int top = height - 12 - 32;
-    g_keep_btn.left = right - keep_w;
-    g_keep_btn.right = right;
-    g_keep_btn.top = top;
-    g_keep_btn.bottom = top + 32;
-    right = g_keep_btn.left;
-    g_done_btn.left = right - mode_gap - done_w;
-    g_done_btn.right = right - mode_gap;
-    g_done_btn.top = top;
-    g_done_btn.bottom = top + 32;
+    int play_top = height - margin - play_h;
+    g_done_btn.left = right - play_w;
+    g_done_btn.right = right;
+    g_done_btn.top = play_top;
+    g_done_btn.bottom = play_top + play_h;
     right = g_done_btn.left;
+    int top = g_done_btn.bottom - mode_h;
     g_star_btn.left = right - group_gap - stars_w;
     g_star_btn.right = right - group_gap;
     g_star_btn.top = top;
@@ -520,6 +520,7 @@ static void draw_button(HDC dc, const RECT *rect, const char *text, int style) {
         fill = RGB(163, 125, 51);
         border = RGB(237, 204, 117);
         text_color = RGB(28, 20, 10);
+        thick = 2;
     }
     fill_rect(dc, rect, fill);
     HPEN pen = CreatePen(PS_SOLID, thick, border);
@@ -549,24 +550,19 @@ static void paint_all(HDC dc, int width, int height) {
     IntersectClipRect(dc, g_map_rect.left, g_map_rect.top, g_map_rect.right, g_map_rect.bottom);
     SetViewportOrgEx(dc, g_map_rect.left, g_map_rect.top, NULL);
 
-    HPEN kept = CreatePen(PS_SOLID, 1, RGB(64, 97, 140));
-    HPEN added = CreatePen(PS_SOLID, 2, RGB(89, 217, 242));
-    for (int pass = 0; pass < 2; pass++) {
-        SelectObject(dc, pass == 0 ? kept : added);
-        for (int i = 0; i < g_model->edge_count; i++) {
-            int a = g_model->edges[i].from;
-            int b = g_model->edges[i].to;
-            if (a < 0 || b < 0 || a >= g_model->star_count || b >= g_model->star_count) continue;
-            if (g_model->stars[a].deleted || g_model->stars[b].deleted) continue;
-            if ((g_model->stars[a].flags | g_model->stars[b].flags) & kHidden) continue;
-            int is_added = g_model->original && find_edge(g_model->original, g_model->original_count, a, b) < 0;
-            if ((pass == 0 && is_added) || (pass == 1 && !is_added)) continue;
-            double ax, ay, bx, by;
-            point_for(g_model->stars[a].x, g_model->stars[a].y, &ax, &ay);
-            point_for(g_model->stars[b].x, g_model->stars[b].y, &bx, &by);
-            MoveToEx(dc, (int)ax, (int)ay, NULL);
-            LineTo(dc, (int)bx, (int)by);
-        }
+    HPEN lane = CreatePen(PS_SOLID, 1, RGB(64, 97, 140));
+    SelectObject(dc, lane);
+    for (int i = 0; i < g_model->edge_count; i++) {
+        int a = g_model->edges[i].from;
+        int b = g_model->edges[i].to;
+        if (a < 0 || b < 0 || a >= g_model->star_count || b >= g_model->star_count) continue;
+        if (g_model->stars[a].deleted || g_model->stars[b].deleted) continue;
+        if ((g_model->stars[a].flags | g_model->stars[b].flags) & kHidden) continue;
+        double ax, ay, bx, by;
+        point_for(g_model->stars[a].x, g_model->stars[a].y, &ax, &ay);
+        point_for(g_model->stars[b].x, g_model->stars[b].y, &bx, &by);
+        MoveToEx(dc, (int)ax, (int)ay, NULL);
+        LineTo(dc, (int)bx, (int)by);
     }
     if (g_lane_dragging && g_lane_from >= 0 && g_lane_from < g_model->star_count &&
         !g_model->stars[g_lane_from].deleted) {
@@ -628,8 +624,7 @@ static void paint_all(HDC dc, int width, int height) {
         }
     }
     SelectObject(dc, GetStockObject(NULL_PEN));
-    DeleteObject(kept);
-    DeleteObject(added);
+    DeleteObject(lane);
     RestoreDC(dc, saved);
 
     saved = SaveDC(dc);
@@ -657,8 +652,12 @@ static void paint_all(HDC dc, int width, int height) {
     draw_button(dc, &g_empire_btn, "Move empires", (!g_lane_mode && !g_star_mode) ? 1 : 0);
     draw_button(dc, &g_lane_btn, "Edit lanes", g_lane_mode ? 1 : 0);
     draw_button(dc, &g_star_btn, "Edit stars", g_star_mode ? 1 : 0);
-    draw_button(dc, &g_done_btn, "Done", 2);
-    draw_button(dc, &g_keep_btn, "Keep original", 0);
+    HFONT play_font = CreateFontA(22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                  CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+    HFONT previous = (HFONT)SelectObject(dc, play_font);
+    draw_button(dc, &g_done_btn, "Play", 2);
+    SelectObject(dc, previous);
+    DeleteObject(play_font);
 }
 
 static void on_paint(HWND window) {
@@ -881,10 +880,6 @@ static LRESULT CALLBACK map_wndproc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
             finish(0);
             return 0;
         }
-        if (point_in(&g_keep_btn, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
-            finish(1);
-            return 0;
-        }
         if (point_in(&g_empire_btn, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
             enter_empire_move();
             redraw(window);
@@ -965,6 +960,114 @@ static LRESULT CALLBACK map_wndproc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
     }
 }
 
+static void map_log(const char *text) {
+    HMODULE module = NULL;
+    if (!text || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                     (LPCSTR)startmap_show, &module)) {
+        return;
+    }
+    wchar_t path[MAX_PATH];
+    DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) {
+        return;
+    }
+    wchar_t *slash = wcsrchr(path, L'\\');
+    if (!slash || slash - path + 24 >= MAX_PATH) {
+        return;
+    }
+    slash[1] = 0;
+    wcscat(path, L"stellaris-win.log");
+    FILE *file = _wfopen(path, L"a");
+    if (!file) {
+        return;
+    }
+    fprintf(file, "%s\n", text);
+    fclose(file);
+}
+
+typedef struct {
+    DWORD pid;
+    HWND best;
+    HWND owned;
+    LONG best_area;
+    LONG owned_area;
+} HostSearch;
+
+static BOOL CALLBACK pick_host(HWND hwnd, LPARAM param) {
+    HostSearch *search = (HostSearch *)param;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != search->pid || !IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    if (GetWindowLong(hwnd, GWL_STYLE) & WS_CHILD) {
+        return TRUE;
+    }
+    char name[64];
+    if (GetClassNameA(hwnd, name, (int)sizeof(name)) > 0 && strcmp(name, "StellarisStartMap") == 0) {
+        return TRUE;
+    }
+    RECT client;
+    if (!GetClientRect(hwnd, &client)) {
+        return TRUE;
+    }
+    LONG width = client.right - client.left;
+    LONG height = client.bottom - client.top;
+    if (width < 320 || height < 240) {
+        return TRUE;
+    }
+    LONG area = width * height;
+    if (GetWindow(hwnd, GW_OWNER)) {
+        if (area > search->owned_area) {
+            search->owned_area = area;
+            search->owned = hwnd;
+        }
+        return TRUE;
+    }
+    if (area > search->best_area) {
+        search->best_area = area;
+        search->best = hwnd;
+    }
+    return TRUE;
+}
+
+static HWND find_host(int *owned_fallback) {
+    HostSearch search;
+    memset(&search, 0, sizeof(search));
+    search.pid = GetCurrentProcessId();
+    EnumWindows(pick_host, (LPARAM)&search);
+    if (search.best) {
+        *owned_fallback = 0;
+        return search.best;
+    }
+    if (search.owned) {
+        *owned_fallback = 1;
+        return search.owned;
+    }
+    *owned_fallback = 0;
+    return NULL;
+}
+
+static int show_editor_cursor(void) {
+    int bumps = 0;
+    while (bumps < 32) {
+        int count = ShowCursor(TRUE);
+        bumps++;
+        if (count >= 0) {
+            break;
+        }
+    }
+    return bumps;
+}
+
+static void restore_editor_cursor(int bumps) {
+    while (bumps > 0) {
+        ShowCursor(FALSE);
+        bumps--;
+    }
+}
+
 int startmap_show(MapModel *model) {
     if (!model || model->star_count < 2 || model->empire_count < 1) {
         return 0;
@@ -985,6 +1088,26 @@ int startmap_show(MapModel *model) {
     g_finished = 0;
     model->kept = 1;
 
+    int owned_fallback = 0;
+    HWND host = find_host(&owned_fallback);
+    if (!host) {
+        map_log("start map host missing");
+        return 0;
+    }
+    RECT client;
+    if (!GetClientRect(host, &client)) {
+        map_log("start map host missing");
+        return 0;
+    }
+    POINT origin = {0, 0};
+    ClientToScreen(host, &origin);
+    int width = client.right - client.left;
+    int height = client.bottom - client.top;
+    if (width < 320 || height < 240) {
+        map_log("start map host missing");
+        return 0;
+    }
+
     WNDCLASSA klass;
     memset(&klass, 0, sizeof(klass));
     klass.lpfnWndProc = map_wndproc;
@@ -993,27 +1116,51 @@ int startmap_show(MapModel *model) {
     klass.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassA(&klass);
 
-    int width = 1280;
-    int height = 800;
-    RECT want = {0, 0, width, height};
-    AdjustWindowRect(&want, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND window = CreateWindowExA(WS_EX_TOPMOST, "StellarisStartMap", "Set Starting Position & Edit Map",
-                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
-                                  want.right - want.left, want.bottom - want.top, NULL, NULL,
-                                  GetModuleHandleA(NULL), NULL);
+    BOOL host_was_enabled = IsWindowEnabled(host);
+    if (host_was_enabled) {
+        EnableWindow(host, FALSE);
+    }
+    HWND window = CreateWindowExA(WS_EX_TOOLWINDOW, "StellarisStartMap", "",
+                                  WS_POPUP | WS_VISIBLE, origin.x, origin.y, width, height,
+                                  host, NULL, GetModuleHandleA(NULL), NULL);
     if (!window) {
+        if (host_was_enabled && IsWindow(host)) {
+            EnableWindow(host, TRUE);
+        }
+        map_log("start map overlay failed");
         return 0;
     }
-    layout_window(width, height);
+    SetWindowPos(window, HWND_TOP, origin.x, origin.y, width, height, SWP_SHOWWINDOW);
+    GetClientRect(window, &client);
+    layout_window(client.right - client.left, client.bottom - client.top);
+    RECT previous_clip;
+    GetClipCursor(&previous_clip);
+    ClipCursor(NULL);
+    int cursor_bumps = show_editor_cursor();
+    SetCursor(LoadCursor(NULL, IDC_ARROW));
     SetForegroundWindow(window);
     SetFocus(window);
+    if (owned_fallback) {
+        map_log("start map overlay owned host");
+    } else {
+        map_log("start map overlay");
+    }
+
     MSG msg;
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }
+    restore_editor_cursor(cursor_bumps);
+    ClipCursor(&previous_clip);
+    if (host_was_enabled && IsWindow(host)) {
+        EnableWindow(host, TRUE);
+    }
     if (IsWindow(window)) {
         DestroyWindow(window);
+    }
+    if (IsWindow(host)) {
+        SetForegroundWindow(host);
     }
     g_model = NULL;
     return 1;

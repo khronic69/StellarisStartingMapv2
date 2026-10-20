@@ -1239,6 +1239,259 @@ static uint8_t *based(uint32_t rva, uintptr_t base) {
     return (uint8_t *)(base + rva);
 }
 
+typedef struct {
+    uint32_t rva;
+    X64Insn in;
+} StarIns;
+
+static int begins_with_jmp(const Image *image, uint32_t rva) {
+    const uint8_t *p = rva_ptr(image, rva, 1);
+    return p && p[0] == 0xE9;
+}
+
+static int walk_ins(const Image *image, uint32_t begin, uint32_t end, StarIns *out, int cap) {
+    int count = 0;
+    uint32_t at = begin;
+    while (at < end && count < cap) {
+        const uint8_t *p = rva_ptr(image, at, 1);
+        if (!p) {
+            break;
+        }
+        uint32_t room = end - at;
+        if (room > 15) {
+            room = 15;
+        }
+        X64Insn insn;
+        int len = x64_decode(p, (int)room, &insn);
+        if (len <= 0) {
+            break;
+        }
+        out[count].rva = at;
+        out[count].in = insn;
+        count++;
+        at += (uint32_t)len;
+    }
+    return count;
+}
+
+// The creator is the call beside "Creating Star!" whose result is clamped to the
+// galaxy edge. Its body hands out an id and stores the star class. The name
+// object and the array allocator are the bytes around that same call.
+static void find_added_star(const Image *image, uintptr_t base, uint32_t db_rva, StartmapBind *out) {
+    uint32_t begin = 0, end = 0;
+    if (!string_func(image, "Creating Star! Random: ", NULL, &begin, &end) || !db_rva) {
+        return;
+    }
+    StarIns *ins = (StarIns *)malloc(8000 * sizeof(StarIns));
+    if (!ins) {
+        return;
+    }
+    int count = walk_ins(image, begin, end, ins, 8000);
+    int call_at = -1;
+    uint32_t create = 0;
+    ptrdiff_t klass = 0;
+    int hits = 0;
+    for (int i = 0; i < count; i++) {
+        if (ins[i].in.op != X64_CALL || !ins[i].in.rel) {
+            continue;
+        }
+        int near_limit = 0;
+        for (int j = i + 1; j < count && j < i + 50; j++) {
+            if (ins[j].in.imm == 0x2FAF080) {
+                near_limit = 1;
+            }
+        }
+        if (!near_limit) {
+            continue;
+        }
+        uint32_t target = rel_target(ins[i].rva, &ins[i].in);
+        StarIns body[900];
+        int bn = walk_ins(image, target, target + 0x300, body, 900);
+        int saw_mask = 0;
+        int saw_db = 0;
+        int stores = 0;
+        ptrdiff_t disp = 0;
+        int saved = 8;
+        for (int b = 0; b < bn; b++) {
+            X64Insn *in = &body[b].in;
+            if (in->imm == 0xffffff) {
+                saw_mask = 1;
+            }
+            if (in->rip && rip_target(body[b].rva, in) == db_rva) {
+                saw_db = 1;
+            }
+            if (!in->mem && in->op == X64_MOV && in->src == saved && in->dst >= 0 && in->dst != saved) {
+                saved = in->dst;
+            }
+            if (saw_db && in->mem && in->op == X64_MOV && in->src == saved && in->disp >= 0x80 && in->disp <= 0x800) {
+                stores++;
+                disp = in->disp;
+            }
+        }
+        if (saw_mask && saw_db && stores == 1) {
+            hits++;
+            call_at = i;
+            create = target;
+            klass = disp;
+        }
+    }
+    if (hits != 1 || call_at < 0) {
+        free(ins);
+        return;
+    }
+    int name_base = -1;
+    ptrdiff_t name_disp = 0;
+    for (int i = call_at - 1; i >= 0 && i >= call_at - 4; i--) {
+        X64Insn *in = &ins[i].in;
+        if (in->op == X64_LEA && in->mem && in->index < 0 && in->dst == 2 && in->base >= 0) {
+            name_base = in->base;
+            name_disp = in->disp;
+            break;
+        }
+    }
+    uint32_t header = 0;
+    uint32_t tail = 0;
+    if (name_base >= 0) {
+        for (int i = call_at - 1; i >= 0 && i >= call_at - 40; i--) {
+            X64Insn *in = &ins[i].in;
+            if (in->op != X64_MOV || !in->mem || in->base != name_base || in->src < 0) {
+                continue;
+            }
+            uint32_t *slot = NULL;
+            if (in->disp == name_disp) {
+                slot = &header;
+            } else if (in->disp == name_disp + 0x40) {
+                slot = &tail;
+            }
+            if (!slot || *slot) {
+                continue;
+            }
+            for (int j = i; j >= 0 && j >= i - 30; j--) {
+                X64Insn *src = &ins[j].in;
+                if (src->op == X64_LEA && src->rip && src->dst == in->src) {
+                    *slot = rip_target(ins[j].rva, src);
+                    break;
+                }
+                if (!src->mem && src->dst == in->src && src->op != X64_LEA) {
+                    break;
+                }
+            }
+        }
+    }
+    ptrdiff_t coord_at = 0;
+    int coord_hits = 0;
+    for (int i = call_at + 1; i < count; i++) {
+        X64Insn *in = &ins[i].in;
+        if (in->op != X64_LEA || !in->mem || in->index >= 0 || in->dst < 0 || in->disp < 0x100 || in->disp > 0x800) {
+            continue;
+        }
+        int saw_flag = 0;
+        int saw_limit = 0;
+        for (int j = i + 1; j < count && j < i + 30; j++) {
+            X64Insn *next = &ins[j].in;
+            if (!next->mem && next->op == X64_MOV && next->dst >= 0 && next->imm == -1) {
+                for (int k = j + 1; k < count && k < j + 4; k++) {
+                    X64Insn *store = &ins[k].in;
+                    if (store->op == X64_MOV && store->mem && store->base == in->dst && store->disp == 0x20 &&
+                        store->src == next->dst) {
+                        saw_flag = 1;
+                    }
+                }
+            }
+            if (next->imm == 0x2FAF080) {
+                saw_limit = 1;
+            }
+        }
+        if (saw_flag && saw_limit) {
+            coord_hits++;
+            coord_at = in->disp;
+        }
+    }
+    int alloc_hits = 0;
+    uint32_t alloc = 0;
+    for (int i = call_at + 1; i < count; i++) {
+        if (ins[i].in.op != X64_MOV || ins[i].in.mem || ins[i].in.dst != 0 || ins[i].in.imm != 8) {
+            continue;
+        }
+        for (int j = i + 1; j < count && j < i + 8; j++) {
+            if (ins[j].in.op == X64_CALL && ins[j].in.rel) {
+                uint32_t target = rel_target(ins[j].rva, &ins[j].in);
+                if (begins_with_jmp(image, target)) {
+                    alloc_hits++;
+                    alloc = target;
+                }
+                break;
+            }
+        }
+    }
+    int grow_hits = 0;
+    uint32_t grow = 0;
+    ptrdiff_t cap_disp = 0;
+    for (int i = 0; i < count; i++) {
+        if (ins[i].in.op != X64_LEA || !ins[i].in.rip) {
+            continue;
+        }
+        uint32_t target = rip_target(ins[i].rva, &ins[i].in);
+        StarIns grow_ins[80];
+        int gn = walk_ins(image, target, target + 0x80, grow_ins, 80);
+        int saw_count = 0;
+        ptrdiff_t other = 0;
+        int others = 0;
+        for (int g = 0; g < gn; g++) {
+            X64Insn *in = &grow_ins[g].in;
+            if (!in->mem || in->width != 4 || (in->base != 1 && in->base != 3) || in->disp <= 0 || in->disp > 0x40) {
+                continue;
+            }
+            if (in->disp == out->array_count) {
+                saw_count = 1;
+            } else if (others == 0) {
+                other = in->disp;
+                others++;
+            } else if (in->disp != other) {
+                others++;
+            }
+        }
+        if (!saw_count || others != 1) {
+            continue;
+        }
+        grow_hits++;
+        grow = target;
+        cap_disp = other;
+    }
+    int free_hits = 0;
+    uint32_t freer = 0;
+    if (grow_hits == 1) {
+        StarIns grow_ins[80];
+        int gn = walk_ins(image, grow, grow + 0x80, grow_ins, 80);
+        for (int g = 0; g < gn; g++) {
+            if (grow_ins[g].in.op != X64_CALL || !grow_ins[g].in.rel) {
+                continue;
+            }
+            uint32_t target = rel_target(grow_ins[g].rva, &grow_ins[g].in);
+            if (!begins_with_jmp(image, target)) {
+                continue;
+            }
+            free_hits++;
+            freer = target;
+        }
+    }
+    if (!header || !tail || header == tail || coord_hits != 1 || alloc_hits != 1 || grow_hits != 1 || free_hits != 1 ||
+        !cap_disp) {
+        free(ins);
+        return;
+    }
+    out->create_star = based(create, base);
+    out->name_header = based(header, base);
+    out->name_tail = based(tail, base);
+    out->array_new = based(alloc, base);
+    out->array_free = based(freer, base);
+    out->star_class = klass;
+    out->coord_at = coord_at;
+    out->array_cap = cap_disp;
+    out->have_create = 1;
+    free(ins);
+}
+
 int startmap_bind(const char *path, uintptr_t base, const char *skip, StartmapBind *out) {
     memset(out, 0, sizeof(*out));
     set_reason("not bound");
@@ -1336,6 +1589,7 @@ int startmap_bind(const char *path, uintptr_t base, const char *skip, StartmapBi
     out->have_static = out->static_empires != NULL;
     out->have_lanes = have_lanes;
     out->have_humans = have_human;
+    find_added_star(&image, base, db_rva, out);
     set_reason("ok");
     close_image(&image);
     return 1;
@@ -1402,10 +1656,19 @@ int main(int argc, char **argv) {
     bad += expect_off("entry_stride", bind.entry_stride, 16);
     bad += expect_off("array_data", bind.array_data, 8);
     bad += expect_off("array_count", bind.array_count, 0x14);
-    if (bind.id_mask != 0xffffff || !bind.have_static || !bind.have_lanes || !bind.have_humans ||
+    bad += expect_ptr("create", bind.create_star, 0x140267ff0);
+    bad += expect_ptr("name", bind.name_header, 0x1423447b8);
+    bad += expect_ptr("name_tail", bind.name_tail, 0x142344830);
+    bad += expect_ptr("array_new", bind.array_new, 0x1420218ac);
+    bad += expect_ptr("array_free", bind.array_free, 0x1420218a4);
+    bad += expect_off("array_cap", bind.array_cap, 0x10);
+    bad += expect_off("star_class", bind.star_class, 0x430);
+    bad += expect_off("coord_at", bind.coord_at, 0x408);
+    if (bind.id_mask != 0xffffff || !bind.have_static || !bind.have_lanes || !bind.have_humans || !bind.have_create ||
         bind.steal_reorder < 14 || bind.steal_static < 14) {
-        printf("FAIL flags mask %x static %d lanes %d human %d steal %d %d\n", bind.id_mask, bind.have_static,
-               bind.have_lanes, bind.have_humans, bind.steal_reorder, bind.steal_static);
+        printf("FAIL flags mask %x static %d lanes %d human %d create %d steal %d %d\n", bind.id_mask,
+               bind.have_static, bind.have_lanes, bind.have_humans, bind.have_create, bind.steal_reorder,
+               bind.steal_static);
         bad++;
     } else {
         printf("ok flags\n");

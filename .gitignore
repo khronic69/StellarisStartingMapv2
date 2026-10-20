@@ -1,6 +1,11 @@
-# Local build products. Rebuild with build.sh or win/build.sh.
+# Local build products. Rebuild with build.sh, win/build.sh, or win/build-windows.bat.
 /startmap
 /win/out/
 *.o
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
 *.dylib
 .DS_Store
