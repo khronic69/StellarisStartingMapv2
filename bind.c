@@ -875,6 +875,127 @@ static int find_calls(const Image *image, uint64_t dest, uint64_t *first, int *n
     return hits == 1;
 }
 
+static int lookup_soft(const Image *image, const char *name, uint64_t *vm) {
+    int hits = 0;
+    uint64_t found = 0;
+    for (int i = 0; i < image->nsyms; i++) {
+        if (strcmp(image->strs + image->syms[i].name_off, name) == 0) {
+            hits++;
+            found = image->syms[i].vm;
+        }
+    }
+    if (hits != 1) {
+        return 0;
+    }
+    *vm = found;
+    return 1;
+}
+
+// InitEmpireSystems sizes the per-star planet lists to the system count
+// before it calls reorder. One add feeds that resize. Two shapes, or a
+// shape that is not the metadata register, leaves the grow unset.
+static int find_planet_lists(const Image *image, uint64_t init_vm, uint64_t reorder_vm, uint64_t grow_vm,
+                             int system_count_off, int *offset) {
+    uint64_t call = 0;
+    int hits = 0;
+    if (!find_calls(image, reorder_vm, &call, &hits)) {
+        return 0;
+    }
+    uint32_t *words = NULL;
+    int count = 0;
+    if (!load_func(image, init_vm, &words, &count, NULL)) {
+        return 0;
+    }
+    int call_index = (int)((call - init_vm) / 4);
+    if (call_index < 1 || call_index >= count) {
+        free(words);
+        return 0;
+    }
+    int mov_at = -1;
+    for (int i = 0; i < call_index; i++) {
+        int rd, rm;
+        if (is_mov_reg(words[i], &rd, &rm) && rd == 22 && rm == 2) {
+            if (mov_at >= 0) {
+                free(words);
+                return 0;
+            }
+            mov_at = i;
+        }
+    }
+    if (mov_at < 0) {
+        free(words);
+        return 0;
+    }
+    int found = -1;
+    int matches = 0;
+    for (int i = 0; i < call_index; i++) {
+        uint64_t target = 0;
+        if (!bl_target(init_vm + (uint64_t)i * 4, words[i], &target) || target != grow_vm) {
+            continue;
+        }
+        int add_at = -1;
+        int imm = 0;
+        int base = -1;
+        for (int j = i - 1; j >= 0 && i - j <= 16; j--) {
+            int rd, rn, add_imm;
+            if (decode_add_imm(words[j], &rd, &rn, &add_imm) && rd == 0) {
+                add_at = j;
+                imm = add_imm;
+                base = rn;
+                break;
+            }
+            if (writes_reg(words[j], 0)) {
+                break;
+            }
+        }
+        int count_at = -1;
+        if (add_at >= 0) {
+            for (int k = add_at + 1; k < i; k++) {
+                int rt, rn, off;
+                if (is_ldr_w(words[k], &rt, &rn, &off) && rt == 1 && off == system_count_off) {
+                    count_at = k;
+                } else if (writes_reg(words[k], 1)) {
+                    count_at = -1;
+                }
+            }
+        }
+        int live = 0;
+        if (add_at >= 0 && base == 2) {
+            live = 1;
+            for (int k = 0; k < add_at; k++) {
+                if (writes_reg(words[k], 2)) {
+                    live = 0;
+                    break;
+                }
+            }
+        } else if (add_at > mov_at && base == 22) {
+            live = 1;
+            for (int k = mov_at + 1; k < add_at; k++) {
+                if (writes_reg(words[k], 22)) {
+                    live = 0;
+                    break;
+                }
+            }
+        }
+        if (add_at < 0 || count_at < 0 || !live || imm <= 0 || imm >= 0x200 || (imm & 7) != 0) {
+            free(words);
+            return 0;
+        }
+        if (matches > 0 && found != imm) {
+            free(words);
+            return 0;
+        }
+        found = imm;
+        matches++;
+    }
+    free(words);
+    if (matches != 1) {
+        return 0;
+    }
+    *offset = found;
+    return 1;
+}
+
 static int check_meta_register(const Image *image, uint64_t reorder_vm, uint64_t init_vm) {
     uint64_t call = 0;
     int hits = 0;
@@ -1146,6 +1267,13 @@ int startmap_bind_file(const char *path, uintptr_t slide, const char *skip, Star
     if (ok && check_fallen_pin(&image, suitable, fallen)) {
         have_pin = 1;
     }
+    uint64_t grow = 0;
+    int planet_off = 0;
+    int have_grow = 0;
+    if (ok && lookup_soft(&image, "__ZN9CPdxArrayIS_IP7CPlanetiEiE17SetSizeAndEmplaceIJEEEviDpRKT_", &grow) &&
+        find_planet_lists(&image, init, reorder, grow, systems + 0x14, &planet_off)) {
+        have_grow = 1;
+    }
 
     uint64_t sites[] = {reorder, static_empires, fallen, suitable, frame};
     const char *site_names[] = {"reorder", "static empires", "fallen empires", "fallen search", "frame"};
@@ -1211,6 +1339,8 @@ int startmap_bind_file(const char *path, uintptr_t slide, const char *skip, Star
     out->object_id = obj_id;
     out->array_data = 8;
     out->array_count = 0x14;
+    out->grow_planet_lists = have_grow ? slide_ptr(grow, slide) : NULL;
+    out->planet_lists = have_grow ? planet_off : 0;
     out->have_neighbors = have_neighbors;
     out->have_fallen_pin = have_pin;
     set_reason("ok");
@@ -1435,6 +1565,8 @@ int main(int argc, char **argv) {
     bad += expect_off("entry_stride", bind.entry_stride, 16);
     bad += expect_off("array_data", bind.array_data, 8);
     bad += expect_off("array_count", bind.array_count, 0x14);
+    bad += expect_ptr("planet_lists_fn", bind.grow_planet_lists, 0x1005d8fdc);
+    bad += expect_off("planet_lists", bind.planet_lists, 0x18);
     if (bind.id_mask != 0xffffff || !bind.have_neighbors || !bind.have_fallen_pin || bind.yield_got) {
         printf("FAIL flags mask %x neighbors %d pin %d yield %p\n", bind.id_mask, bind.have_neighbors,
                bind.have_fallen_pin, bind.yield_got);

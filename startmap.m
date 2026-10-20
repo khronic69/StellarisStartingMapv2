@@ -23,6 +23,7 @@
 // and that lane is added. Right-click a lane to delete it.
 // Edit stars: drag a star to move it, click empty space to add one,
 // or right-click a star to remove it. An empire home stays.
+// Play writes the edits. Closing the map leaves the generated galaxy.
 //
 // The choice file is -1 to keep the game's picks, or:
 //   <empire count>
@@ -121,7 +122,6 @@ static NSButton *g_empire_button;
 static NSButton *g_lane_button;
 static NSButton *g_star_button;
 static NSButton *g_done_button;
-static NSButton *g_keep_button;
 static FallenSys *g_fallen;
 static int g_fallen_count;
 static int g_fallen_state;
@@ -863,7 +863,6 @@ static void reset_map_state(void) {
     g_lane_button = nil;
     g_star_button = nil;
     g_done_button = nil;
-    g_keep_button = nil;
     g_legend_view = nil;
     g_map = nil;
 }
@@ -889,6 +888,7 @@ static void paint_button(NSButton *button, int style) {
         fill = [NSColor colorWithSRGBRed:0.64 green:0.49 blue:0.20 alpha:1];
         border = [NSColor colorWithSRGBRed:0.93 green:0.80 blue:0.46 alpha:1];
         text = [NSColor colorWithSRGBRed:0.11 green:0.08 blue:0.04 alpha:1];
+        border_width = 2;
         weight = NSFontWeightSemibold;
     }
     button.layer.backgroundColor = fill.CGColor;
@@ -896,9 +896,10 @@ static void paint_button(NSButton *button, int style) {
     button.layer.borderWidth = border_width;
     NSMutableParagraphStyle *align = [NSMutableParagraphStyle new];
     align.alignment = NSTextAlignmentCenter;
+    CGFloat size = style == kButtonDone ? 20 : 13;
     button.attributedTitle = [[NSAttributedString alloc] initWithString:button.title
                                                               attributes:@{
-                                                                  NSFontAttributeName : [NSFont systemFontOfSize:13 weight:weight],
+                                                                  NSFontAttributeName : [NSFont systemFontOfSize:size weight:weight],
                                                                   NSForegroundColorAttributeName : text,
                                                                   NSParagraphStyleAttributeName : align
                                                               }];
@@ -909,7 +910,6 @@ static void update_mode_buttons(void) {
     paint_button(g_lane_button, g_lane_mode ? kButtonOn : kButtonIdle);
     paint_button(g_star_button, g_star_mode ? kButtonOn : kButtonIdle);
     paint_button(g_done_button, kButtonDone);
-    paint_button(g_keep_button, kButtonIdle);
 }
 
 static void enter_empire_move_mode(void) {
@@ -918,6 +918,17 @@ static void enter_empire_move_mode(void) {
     clear_lane_drag();
     g_drag_star = -1;
     g_fallen_selected = -1;
+    update_mode_buttons();
+}
+
+// Fallen rows are not the numbered empires. Switching mode must keep that row selected.
+static void enter_fallen_move_mode(int index) {
+    g_lane_mode = 0;
+    g_star_mode = 0;
+    clear_lane_drag();
+    g_drag_star = -1;
+    g_selected = -1;
+    g_fallen_selected = index;
     update_mode_buttons();
 }
 
@@ -1153,10 +1164,8 @@ static NSColor *fallen_color(unsigned owner) {
     double minx, miny, scale;
     NSPoint origin;
     [self layoutOfMinX:&minx minY:&miny scale:&scale origin:&origin];
-    NSBezierPath *kept = [NSBezierPath bezierPath];
-    NSBezierPath *added = [NSBezierPath bezierPath];
-    kept.lineWidth = 1;
-    added.lineWidth = 2;
+    NSBezierPath *lanes = [NSBezierPath bezierPath];
+    lanes.lineWidth = 1;
     for (int i = 0; i < g_edge_count; i++) {
         int a = g_edges[i].from;
         int b = g_edges[i].to;
@@ -1171,14 +1180,11 @@ static NSColor *fallen_color(unsigned owner) {
         }
         NSPoint pa = [self pointForStar:g_stars[a] minX:minx minY:miny scale:scale origin:origin];
         NSPoint pb = [self pointForStar:g_stars[b] minX:minx minY:miny scale:scale origin:origin];
-        NSBezierPath *path = find_edge(g_original, g_original_count, a, b) >= 0 ? kept : added;
-        [path moveToPoint:pa];
-        [path lineToPoint:pb];
+        [lanes moveToPoint:pa];
+        [lanes lineToPoint:pb];
     }
     [[NSColor colorWithCalibratedRed:0.25 green:0.38 blue:0.55 alpha:0.85] setStroke];
-    [kept stroke];
-    [[NSColor colorWithCalibratedRed:0.35 green:0.85 blue:0.95 alpha:1] setStroke];
-    [added stroke];
+    [lanes stroke];
     if (g_lane_dragging && g_lane_from >= 0 && g_lane_from < g_star_count && !g_stars[g_lane_from].deleted) {
         NSPoint from = [self pointForStar:g_stars[g_lane_from] minX:minx minY:miny scale:scale origin:origin];
         NSPoint to = g_lane_cursor;
@@ -1447,7 +1453,17 @@ static NSColor *fallen_color(unsigned owner) {
     g_did_drag = 0;
     g_drag_star = -1;
     int home_empire = hit >= 0 ? empire_on_star(hit) : -1;
+    int home_fallen = hit >= 0 ? fallen_on_star(hit) : -1;
     int in_empire_move = !g_lane_mode && !g_star_mode && g_fallen_selected < 0;
+    if (home_fallen >= 0 && event.buttonNumber == 0 && !g_lane_mode &&
+        (g_star_mode || g_fallen_selected != home_fallen)) {
+        g_panning = 0;
+        enter_fallen_move_mode(home_fallen);
+        show_selection();
+        [self setNeedsDisplay:YES];
+        [self.legend setNeedsDisplay:YES];
+        return;
+    }
     if (home_empire >= 0 && event.buttonNumber == 0 && !g_lane_mode && !in_empire_move) {
         g_selected = home_empire;
         g_panning = 0;
@@ -1699,8 +1715,7 @@ static NSColor *fallen_color(unsigned owner) {
         return;
     }
     if (row >= g_empire_count) {
-        g_fallen_selected = row - g_empire_count;
-        g_selected = -1;
+        enter_fallen_move_mode(row - g_empire_count);
     } else {
         g_selected = row;
         enter_empire_move_mode();
@@ -1736,7 +1751,6 @@ static void layout_picker(NSView *root) {
     NSButton *stars = nil;
     NSButton *lanes = nil;
     NSButton *done = nil;
-    NSButton *keep = nil;
     for (NSView *sub in root.subviews) {
         if ([sub isKindOfClass:[MapView class]]) {
             map = sub;
@@ -1746,7 +1760,6 @@ static void layout_picker(NSView *root) {
             if (sub.tag == 3) stars = (NSButton *)sub;
             else if (sub.tag == 4) lanes = (NSButton *)sub;
             else if (sub.tag == 5) done = (NSButton *)sub;
-            else if (sub.tag == 6) keep = (NSButton *)sub;
             else if (sub.tag == 7) empires = (NSButton *)sub;
         } else if ([sub isKindOfClass:[NSTextField class]]) {
             if (sub.tag == 2) help = (NSTextField *)sub;
@@ -1757,7 +1770,9 @@ static void layout_picker(NSView *root) {
     if (help) {
         help.frame = NSMakeRect(16, height - help_h - 8, width * 0.62, help_h);
     }
-    CGFloat map_bottom = 52;
+    CGFloat play_h = 48;
+    CGFloat margin = 14;
+    CGFloat map_bottom = margin + play_h + 10;
     CGFloat map_h = height - help_h - 8 - 8 - map_bottom;
     if (map_h < 80) {
         map_h = 80;
@@ -1784,32 +1799,30 @@ static void layout_picker(NSView *root) {
     if (scroll) {
         scroll.frame = NSMakeRect(gap * 2 + map_w, map_bottom, legend_w, map_h);
     }
-    CGFloat keep_w = 148;
-    CGFloat done_w = 110;
+    CGFloat play_w = 200;
     CGFloat lanes_w = 118;
     CGFloat stars_w = 118;
     CGFloat empires_w = 132;
+    CGFloat mode_h = 32;
     CGFloat mode_gap = 4;
     CGFloat group_gap = 16;
     CGFloat right = width - 16;
-    if (keep) {
-        keep.frame = NSMakeRect(right - keep_w, 12, keep_w, 32);
-        right = NSMinX(keep.frame);
-    }
+    CGFloat play_top = margin;
     if (done) {
-        done.frame = NSMakeRect(right - mode_gap - done_w, 12, done_w, 32);
+        done.frame = NSMakeRect(right - play_w, play_top, play_w, play_h);
         right = NSMinX(done.frame);
     }
+    CGFloat mode_top = play_top + play_h - mode_h;
     if (stars) {
-        stars.frame = NSMakeRect(right - group_gap - stars_w, 12, stars_w, 32);
+        stars.frame = NSMakeRect(right - group_gap - stars_w, mode_top, stars_w, mode_h);
         right = NSMinX(stars.frame);
     }
     if (lanes) {
-        lanes.frame = NSMakeRect(right - mode_gap - lanes_w, 12, lanes_w, 32);
+        lanes.frame = NSMakeRect(right - mode_gap - lanes_w, mode_top, lanes_w, mode_h);
         right = NSMinX(lanes.frame);
     }
     if (empires) {
-        empires.frame = NSMakeRect(right - mode_gap - empires_w, 12, empires_w, 32);
+        empires.frame = NSMakeRect(right - mode_gap - empires_w, mode_top, empires_w, mode_h);
         right = NSMinX(empires.frame);
     }
     (void)detail;
@@ -1854,17 +1867,6 @@ static void layout_picker(NSView *root) {
 - (void)done:(id)sender {
     (void)sender;
     write_homes();
-    if (self.embedded) {
-        self.finished = YES;
-        return;
-    }
-    [NSApp stopModal];
-    [self.window close];
-}
-
-- (void)keepOriginal:(id)sender {
-    (void)sender;
-    write_keep();
     if (self.embedded) {
         self.finished = YES;
         return;
@@ -2029,18 +2031,12 @@ static PickerRoot *build_picker_root(PickController *controller, NSRect frame) {
     scroll.borderType = NSNoBorder;
     scroll.documentView = legend;
 
-    NSButton *done = [NSButton buttonWithTitle:@"Done" target:controller action:@selector(done:)];
+    NSButton *done = [NSButton buttonWithTitle:@"Play" target:controller action:@selector(done:)];
     done.translatesAutoresizingMaskIntoConstraints = YES;
     done.tag = 5;
     done.bordered = NO;
     done.wantsLayer = YES;
     g_done_button = done;
-    NSButton *keep = [NSButton buttonWithTitle:@"Keep original" target:controller action:@selector(keepOriginal:)];
-    keep.translatesAutoresizingMaskIntoConstraints = YES;
-    keep.tag = 6;
-    keep.bordered = NO;
-    keep.wantsLayer = YES;
-    g_keep_button = keep;
     NSButton *empires = [NSButton buttonWithTitle:@"Move empires" target:controller action:@selector(showEmpires:)];
     empires.translatesAutoresizingMaskIntoConstraints = YES;
     empires.tag = 7;
@@ -2069,7 +2065,6 @@ static PickerRoot *build_picker_root(PickController *controller, NSRect frame) {
     [root addSubview:lanes];
     [root addSubview:stars];
     [root addSubview:done];
-    [root addSubview:keep];
     update_mode_buttons();
     layout_picker(root);
     return root;
@@ -2097,7 +2092,7 @@ static NSTimer *make_fallen_timer(void) {
 }
 
 // The loading screen is an OpenGL drawable on SDLView. Removing that view
-// from the window destroys the drawable, and Done then crashes on the next
+// from the window destroys the drawable, and Play then crashes on the next
 // frame. Leave SDLView in place. Drop the drawable while the picker is up,
 // then update the same context so the game can draw again.
 static id object_ivar(id object, const char *name) {

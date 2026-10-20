@@ -29,6 +29,7 @@ typedef struct StartmapBind {
     void *insert_ref;
     void *human_owner;
     void *yield_got;
+    void *grow_planet_lists;
     ptrdiff_t system_array;
     ptrdiff_t hyperlanes;
     ptrdiff_t coord;
@@ -48,6 +49,7 @@ typedef struct StartmapBind {
     ptrdiff_t entry_stride;
     ptrdiff_t array_data;
     ptrdiff_t array_count;
+    ptrdiff_t planet_lists;
     uint32_t id_mask;
     int have_neighbors;
     int have_fallen_pin;

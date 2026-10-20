@@ -1,6 +1,6 @@
 // Galaxy map. Functions and field offsets come from bind.c at launch.
-// Steam still loads ~/stellaris-cheat-menu/libcheatmenu.dylib.
-// The Launch Option does not change. The right-click menu is not linked.
+// install.command loads this through Steam's Play button.
+// The right-click menu is not linked.
 
 #import "bind.h"
 #import "galaxy.h"
@@ -316,8 +316,12 @@ static void apply_start_lanes(uint32_t *ids, int system_count, struct StartPair 
                 if (lane_has(right, left_id)) {
                     remove(right, &left_id);
                 }
-                removed++;
-                snprintf(line, sizeof(line), "start lane remove %d %d", from, to);
+                if (lane_has(left, right_id) || lane_has(right, left_id)) {
+                    snprintf(line, sizeof(line), "start lane remove missed %d %d", from, to);
+                } else {
+                    removed++;
+                    snprintf(line, sizeof(line), "start lane remove %d %d", from, to);
+                }
             } else {
                 if (!lane_has(left, right_id)) {
                     add(left, right);
@@ -325,8 +329,12 @@ static void apply_start_lanes(uint32_t *ids, int system_count, struct StartPair 
                 if (!lane_has(right, left_id)) {
                     add(right, left);
                 }
-                added++;
-                snprintf(line, sizeof(line), "start lane add %d %d", from, to);
+                if (!lane_has(left, right_id) || !lane_has(right, left_id)) {
+                    snprintf(line, sizeof(line), "start lane missing %d %d", from, to);
+                } else {
+                    added++;
+                    snprintf(line, sizeof(line), "start lane add %d %d", from, to);
+                }
             }
             cheat_log(line);
         }
@@ -382,7 +390,9 @@ static void *create_star(void *game, int64_t x, int64_t y) {
     NameCtorFn ctor = (NameCtorFn)g_bind.name_ctor;
     NameDtorFn dtor = (NameDtorFn)g_bind.name_dtor;
     CreateStarFn create = (CreateStarFn)g_bind.create_star;
-    ctor(name, "Star", 0);
+    // GenerateStars default-constructs an empty name. A filled-in name
+    // skips the later random star name.
+    ctor(name, "", 0);
     void *object = create(game, name, star_class);
     dtor(name);
     if (!plausible_ptr(object)) {
@@ -398,8 +408,8 @@ static void *create_star(void *game, int64_t x, int64_t y) {
     for (int index = 0; index < count; index++) {
         uint32_t *live = *(uint32_t **)((uint8_t *)game + kSystemIds);
         if (live && live[index] == id) {
-            cheat_log("start star add failed");
-            return NULL;
+            move_star(object, x, y);
+            return object;
         }
     }
     move_star(object, x, y);
@@ -1663,6 +1673,35 @@ static void offer_start_pick(int *homes, int empire_count, void *meta, int previ
     }
 }
 
+// The per-star planet lists were sized before this hook. A smaller count
+// destroys the tail, so this only grows.
+static int planet_list_count(void *meta) {
+    if (!plausible_ptr(meta) || g_bind.planet_lists <= 0) {
+        return -1;
+    }
+    int32_t listed = *(int32_t *)((uint8_t *)meta + g_bind.planet_lists + g_bind.array_count);
+    if (listed < 0 || listed > 4096) {
+        return -1;
+    }
+    return listed;
+}
+
+static void fit_planet_lists(void *meta, int systems) {
+    if (!g_bind.grow_planet_lists || systems < 2 || systems > 4096) {
+        return;
+    }
+    int have = planet_list_count(meta);
+    if (have < 0 || systems <= have) {
+        return;
+    }
+    typedef void (*GrowFn)(void *, int);
+    ((GrowFn)g_bind.grow_planet_lists)((uint8_t *)meta + g_bind.planet_lists, systems);
+    int now = planet_list_count(meta);
+    char line[80];
+    snprintf(line, sizeof(line), "start planet lists %d to %d", have, now);
+    cheat_log(line);
+}
+
 // InitEmpireSystems keeps the galaxy metadata in x22 across this call.
 // The naked stub copies x22 in before C code can reuse it.
 extern "C" void cheat_reorder_c(unsigned mode, int *indices, int count, void *random, void *clusters, void *meta) {
@@ -1676,7 +1715,47 @@ extern "C" void cheat_reorder_c(unsigned mode, int *indices, int count, void *ra
             meta = NULL;
         }
     }
+    int prior_systems = -1;
+    void *game = g_bind.game_state ? *(void **)g_bind.game_state : NULL;
+    if (plausible_ptr(game)) {
+        prior_systems = *(int32_t *)((uint8_t *)game + kSystemCount);
+        if (prior_systems < 1 || prior_systems > 4096) {
+            prior_systems = -1;
+        }
+    }
+    int *saved = NULL;
+    if (indices && count > 0 && count <= 200) {
+        saved = (int *)malloc((size_t)count * sizeof(int));
+        if (saved) {
+            memcpy(saved, indices, (size_t)count * sizeof(int));
+        }
+    }
     offer_start_pick(indices, count, meta, g_bind.have_fallen_pin);
+    if (meta && plausible_ptr(game)) {
+        int systems = *(int32_t *)((uint8_t *)game + kSystemCount);
+        fit_planet_lists(meta, systems);
+    }
+    int limit = planet_list_count(meta);
+    if (limit < 0) {
+        limit = prior_systems;
+    }
+    if (saved) {
+        if (indices && limit >= 0) {
+            for (int index = 0; index < count; index++) {
+                if (indices[index] >= 0 && indices[index] < limit) {
+                    continue;
+                }
+                if (saved[index] < 0 || saved[index] >= limit) {
+                    continue;
+                }
+                char line[96];
+                snprintf(line, sizeof(line), "start empire %d kept system %d", index, saved[index]);
+                cheat_log(line);
+                indices[index] = saved[index];
+            }
+        }
+        free(saved);
+    }
 }
 
 __attribute__((naked)) static void cheat_reorder(void) {

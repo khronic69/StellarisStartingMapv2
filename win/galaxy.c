@@ -964,6 +964,9 @@ static void offer_map(int *homes, int empire_count) {
     free(before);
 }
 
+// A home on a star added in offer_map crashes until the planet lists grow.
+// win/NEW-STAR-HOME.md is the Windows port of the Mac fix. Do that before
+// changing this hook. This function does not receive the galaxy metadata.
 STARTMAP_NOINLINE static void hooked_reorder(unsigned mode, int *homes, int count, void *random,
                                             void *clusters) {
     g_reorder(mode, homes, count, random, clusters);
