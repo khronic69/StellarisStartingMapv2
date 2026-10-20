@@ -23,6 +23,7 @@ typedef struct StartmapBind {
     uint8_t *name_tail;
     uint8_t *array_new;
     uint8_t *array_free;
+    uint8_t *grow_planet_lists;
     ptrdiff_t system_array;
     ptrdiff_t hyperlanes;
     ptrdiff_t coord_disp;
@@ -41,6 +42,7 @@ typedef struct StartmapBind {
     ptrdiff_t array_cap;
     ptrdiff_t star_class;
     ptrdiff_t coord_at;
+    ptrdiff_t planet_lists;
     uint32_t id_mask;
     int steal_reorder;
     int steal_static;
@@ -48,6 +50,26 @@ typedef struct StartmapBind {
     int have_lanes;
     int have_humans;
     int have_create;
+    int meta_reg;
+    int static_resizes;
+    int static_calls_reorder;
+    // Lane-distance checks that load a galactic object by id and read its
+    // hyperlane count. A removed star leaves a null at that id.
+    uint8_t *hole_site[4];
+    uint8_t *hole_skip[4];
+    uint8_t *hole_next[4];
+    int hole_reg[4];
+    int hole_len[4];
+    int hole_count;
+    // The matrix walk reads one more field of each object. Both of its
+    // branches use that object, so a null has to leave the iteration.
+    uint8_t *slot_site[4];
+    uint8_t *slot_skip[4];
+    uint8_t *slot_next[4];
+    uint8_t *slot_step[4];
+    int slot_reg[4];
+    int slot_len[4];
+    int slot_count;
 } StartmapBind;
 
 int startmap_bind(const char *path, uintptr_t base, const char *skip, StartmapBind *out);

@@ -35,8 +35,10 @@ static StartmapBind g_bind;
 static ReorderFn g_reorder;
 static StaticFn g_static;
 static int g_shown;
+static int g_inside;
 static uint8_t *g_tramp_page;
 static int g_tramp_used;
+static int g_holes_on;
 
 static void log_line(const char *text) {
     if (!text) {
@@ -886,6 +888,9 @@ static void offer_map(int *homes, int empire_count) {
     if (doomed_count && !g_bind.have_lanes) {
         log_line("start star delete stayed off");
         doomed_count = 0;
+    } else if (doomed_count && !g_holes_on) {
+        log_line("start star delete guard stayed off");
+        doomed_count = 0;
     }
     for (int i = 0; i < doomed_count; i++) {
         for (int j = i + 1; j < doomed_count; j++) {
@@ -964,24 +969,506 @@ static void offer_map(int *homes, int empire_count) {
     free(before);
 }
 
-// A home on a star added in offer_map crashes until the planet lists grow.
-// win/NEW-STAR-HOME.md is the Windows port of the Mac fix. Do that before
-// changing this hook. This function does not receive the galaxy metadata.
-STARTMAP_NOINLINE static void hooked_reorder(unsigned mode, int *homes, int count, void *random,
-                                            void *clusters) {
+static int system_count_now(void) {
+    void *game = g_bind.game_state ? *(void **)g_bind.game_state : NULL;
+    if (!plausible(game)) {
+        return -1;
+    }
+    int32_t count = *(int32_t *)((uint8_t *)game + g_bind.system_array + g_bind.array_count);
+    if (count < 1 || count > 4096) {
+        return -1;
+    }
+    return count;
+}
+
+static void *checked_meta(void *meta, int *homes, int count) {
+    if (!plausible(meta)) {
+        return NULL;
+    }
+    int *listed = *(int **)((uint8_t *)meta + g_bind.array_data);
+    int listed_count = *(int *)((uint8_t *)meta + g_bind.array_count);
+    if (listed != homes || listed_count != count) {
+        return NULL;
+    }
+    return meta;
+}
+
+static int planet_list_count(void *meta) {
+    if (!plausible(meta) || g_bind.planet_lists <= 0) {
+        return -1;
+    }
+    int32_t listed = *(int32_t *)((uint8_t *)meta + g_bind.planet_lists + g_bind.array_count);
+    if (listed < 0 || listed > 4096) {
+        return -1;
+    }
+    return listed;
+}
+
+// A smaller count destroys the tail of the array. Only grow.
+static void fit_planet_lists(void *meta, int systems) {
+    if (!g_bind.grow_planet_lists || !plausible(meta) || systems < 2 || systems > 4096) {
+        return;
+    }
+    int have = planet_list_count(meta);
+    if (have < 0 || systems <= have) {
+        return;
+    }
+    typedef void (*GrowFn)(void *, int);
+    ((GrowFn)g_bind.grow_planet_lists)((uint8_t *)meta + g_bind.planet_lists, systems);
+    log_fmt("start planet lists %d to %d", have, planet_list_count(meta), 0);
+}
+
+static void restore_homes(int *homes, int count, const int *saved, int limit) {
+    if (!saved || !homes || count < 1 || limit < 0) {
+        return;
+    }
+    for (int index = 0; index < count; index++) {
+        if (homes[index] >= 0 && homes[index] < limit) {
+            continue;
+        }
+        if (saved[index] < 0 || saved[index] >= limit) {
+            continue;
+        }
+        log_fmt("start empire %d kept system %d", index, saved[index], 0);
+        homes[index] = saved[index];
+    }
+}
+
+// g_shown blocks a second offer in the same generation. Quit-to-menu keeps
+// this DLL loaded, so each outermost galaxy hook clears it.
+STARTMAP_NOINLINE static void hooked_reorder_c(unsigned mode, int *homes, int count, void *random, void *clusters,
+                                              void *meta) {
+    int outer = g_inside == 0;
+    g_inside++;
+    if (outer) {
+        g_shown = 0;
+    }
     g_reorder(mode, homes, count, random, clusters);
+    meta = checked_meta(meta, homes, count);
+    int prior = system_count_now();
+    int *saved = NULL;
+    if (homes && count > 0 && count <= 200) {
+        saved = (int *)malloc((size_t)count * sizeof(int));
+        if (saved) {
+            memcpy(saved, homes, (size_t)count * sizeof(int));
+        }
+    }
     offer_map(homes, count);
+    if (meta) {
+        fit_planet_lists(meta, system_count_now());
+    }
+    int limit = planet_list_count(meta);
+    if (limit < 0) {
+        limit = prior;
+    }
+    restore_homes(homes, count, saved, limit);
+    free(saved);
+    g_inside--;
 }
 
 STARTMAP_NOINLINE static void hooked_static(void *random, void *meta, void *parts) {
-    if (!g_shown && plausible(meta)) {
-        int *homes = *(int **)((uint8_t *)meta + g_bind.array_data);
-        int count = *(int *)((uint8_t *)meta + g_bind.array_count);
+    int outer = g_inside == 0;
+    g_inside++;
+    if (outer) {
+        g_shown = 0;
+    }
+    int *homes = NULL;
+    int count = 0;
+    int *saved = NULL;
+    int prior = system_count_now();
+    if (plausible(meta)) {
+        homes = *(int **)((uint8_t *)meta + g_bind.array_data);
+        count = *(int *)((uint8_t *)meta + g_bind.array_count);
         if (plausible(homes) && count > 0 && count <= 200) {
+            saved = (int *)malloc((size_t)count * sizeof(int));
+            if (saved) {
+                memcpy(saved, homes, (size_t)count * sizeof(int));
+            }
             offer_map(homes, count);
         }
     }
+    if (!g_bind.static_resizes) {
+        restore_homes(homes, count, saved, prior);
+    }
+    free(saved);
     g_static(random, meta, parts);
+    g_inside--;
+}
+
+static int meta_reg_copyable(int reg) {
+    return reg == 3 || reg == 5 || reg == 6 || reg == 7 || (reg >= 12 && reg <= 15);
+}
+
+static uint8_t *emit_bytes(uint8_t *p, const uint8_t *bytes, int count) {
+    memcpy(p, bytes, (size_t)count);
+    return p + count;
+}
+
+static int encode_push_pop(int reg, int pop, uint8_t *out) {
+    int op = pop ? 0x58 : 0x50;
+    if (reg < 0 || reg > 15 || reg == 4) {
+        return 0;
+    }
+    if (reg < 8) {
+        out[0] = (uint8_t)(op + reg);
+        return 1;
+    }
+    out[0] = 0x41;
+    out[1] = (uint8_t)(op + (reg - 8));
+    return 2;
+}
+
+// The patch jumps here. Metadata is a nonvolatile the caller still holds.
+// Copy it before C runs. Entry rsp is 8 mod 16. The call needs 0 mod 16,
+// so the push (8 bytes) is followed by a 16-byte-multiple subtract.
+// Clusters were at [rsp+0x28] and land at [rsp+0x60]. The saved register
+// lands at [rsp+0x30] and becomes arg6.
+static void *make_reorder_stub(void *hook) {
+    if (!g_tramp_page || g_tramp_used + 80 > 4096) {
+        return NULL;
+    }
+    uint8_t *start = g_tramp_page + g_tramp_used;
+    uint8_t *p = start;
+    int reg = g_bind.meta_reg;
+    int copy = meta_reg_copyable(reg);
+    uint8_t enc[2];
+    int enc_n = 0;
+    if (copy) {
+        enc_n = encode_push_pop(reg, 0, enc);
+        if (!enc_n) {
+            return NULL;
+        }
+        p = emit_bytes(p, enc, enc_n);
+        static const uint8_t open_copy[] = {
+            0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x84, 0x24, 0x60, 0x00, 0x00, 0x00, 0x48, 0x89, 0x44, 0x24,
+            0x20, 0x48, 0x8B, 0x44, 0x24, 0x30, 0x48, 0x89, 0x44, 0x24, 0x28,
+        };
+        p = emit_bytes(p, open_copy, (int)sizeof(open_copy));
+    } else {
+        static const uint8_t open_null[] = {
+            0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x84, 0x24, 0x60, 0x00, 0x00, 0x00, 0x48, 0x89, 0x44,
+            0x24, 0x20, 0x33, 0xC0, 0x48, 0x89, 0x44, 0x24, 0x28,
+        };
+        p = emit_bytes(p, open_null, (int)sizeof(open_null));
+    }
+    *p++ = 0x48;
+    *p++ = 0xB8;
+    uint64_t dest = (uint64_t)hook;
+    memcpy(p, &dest, 8);
+    p += 8;
+    *p++ = 0xFF;
+    *p++ = 0xD0;
+    if (copy) {
+        static const uint8_t close_copy[] = {0x48, 0x83, 0xC4, 0x30};
+        p = emit_bytes(p, close_copy, (int)sizeof(close_copy));
+        enc_n = encode_push_pop(reg, 1, enc);
+        p = emit_bytes(p, enc, enc_n);
+    } else {
+        static const uint8_t close_null[] = {0x48, 0x83, 0xC4, 0x38};
+        p = emit_bytes(p, close_null, (int)sizeof(close_null));
+    }
+    *p++ = 0xC3;
+    g_tramp_used += (int)(p - start);
+    g_tramp_used = (g_tramp_used + 15) & ~15;
+    return start;
+}
+
+// A 5-byte call only reaches ±2GB. The trampoline page can land anywhere.
+static uint8_t *alloc_near(void *anchor) {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    uintptr_t gran = info.dwAllocationGranularity;
+    if (gran == 0 || (gran & (gran - 1)) != 0) {
+        gran = 0x10000;
+    }
+    uintptr_t target = (uintptr_t)anchor & ~(gran - 1);
+    uintptr_t min_app = (uintptr_t)info.lpMinimumApplicationAddress;
+    uintptr_t max_app = (uintptr_t)info.lpMaximumApplicationAddress;
+    const uintptr_t span = 0x70000000ULL;
+    for (uintptr_t step = gran; step < span; step += gran) {
+        uintptr_t choice[2];
+        int choices = 0;
+        if (target > step && target - step >= min_app) {
+            choice[choices++] = target - step;
+        }
+        if (target + step > target && target + step <= max_app) {
+            choice[choices++] = target + step;
+        }
+        for (int i = 0; i < choices; i++) {
+            MEMORY_BASIC_INFORMATION region;
+            if (!VirtualQuery((void *)choice[i], &region, sizeof(region)) || region.State != MEM_FREE) {
+                continue;
+            }
+            uint8_t *page = (uint8_t *)VirtualAlloc((void *)choice[i], 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!page) {
+                continue;
+            }
+            intptr_t delta = (intptr_t)page - (intptr_t)anchor;
+            if (delta <= -0x70000000LL || delta >= 0x70000000LL) {
+                VirtualFree(page, 0, MEM_RELEASE);
+                continue;
+            }
+            return page;
+        }
+    }
+    return NULL;
+}
+
+static int fit_rel32(const uint8_t *from, const uint8_t *to, int32_t *rel) {
+    intptr_t delta = (intptr_t)to - (intptr_t)from;
+    if (delta < (intptr_t)INT32_MIN || delta > (intptr_t)INT32_MAX) {
+        return 0;
+    }
+    *rel = (int32_t)delta;
+    return 1;
+}
+
+// Null and a zero lane count both take the original skip. The continue path
+// does not read the compare flags. test/cmp only touch flags.
+static int write_hole_stub(uint8_t *stub, int reg, uint8_t *skip, uint8_t *next) {
+    if (reg < 0 || reg > 15 || reg == 4) {
+        return 0;
+    }
+    int low = reg < 8 ? reg : reg - 8;
+    int cmp_len = reg < 8 ? 7 : 8;
+    stub[0] = reg < 8 ? 0x48 : 0x4D;
+    stub[1] = 0x85;
+    stub[2] = (uint8_t)(0xC0 + low * 9);
+    int32_t rel_skip1 = 0;
+    int32_t rel_skip2 = 0;
+    int32_t rel_next = 0;
+    if (!fit_rel32(stub + 9, skip, &rel_skip1) || !fit_rel32(stub + 15 + cmp_len, skip, &rel_skip2) ||
+        !fit_rel32(stub + 20 + cmp_len, next, &rel_next)) {
+        return 0;
+    }
+    stub[3] = 0x0F;
+    stub[4] = 0x84;
+    memcpy(stub + 5, &rel_skip1, 4);
+    uint8_t *cmp = stub + 9;
+    if (reg >= 8) {
+        *cmp++ = 0x41;
+    }
+    *cmp++ = 0x83;
+    *cmp++ = (uint8_t)(0xB8 + low);
+    *cmp++ = 0x9C;
+    *cmp++ = 0x05;
+    *cmp++ = 0x00;
+    *cmp++ = 0x00;
+    *cmp++ = 0x00;
+    if ((int)(cmp - (stub + 9)) != cmp_len) {
+        return 0;
+    }
+    uint8_t *jz = stub + 9 + cmp_len;
+    jz[0] = 0x0F;
+    jz[1] = 0x84;
+    memcpy(jz + 2, &rel_skip2, 4);
+    uint8_t *jmp = jz + 6;
+    jmp[0] = 0xE9;
+    memcpy(jmp + 1, &rel_next, 4);
+    return (int)(jmp + 5 - stub);
+}
+
+static int patch_rel32(uint8_t *site, int len, uint8_t *stub) {
+    if (len < 5 || len > 16) {
+        return 0;
+    }
+    int32_t rel = 0;
+    if (!fit_rel32(site + 5, stub, &rel)) {
+        return 0;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(site, (SIZE_T)len, PAGE_EXECUTE_READWRITE, &old)) {
+        return 0;
+    }
+    site[0] = 0xE9;
+    memcpy(site + 1, &rel, 4);
+    for (int i = 5; i < len; i++) {
+        site[i] = 0x90;
+    }
+    DWORD now = 0;
+    VirtualProtect(site, (SIZE_T)len, old, &now);
+    FlushInstructionCache(GetCurrentProcess(), site, (SIZE_T)len);
+    return 1;
+}
+
+static void restore_site(uint8_t *site, const uint8_t *saved, int len) {
+    DWORD old = 0;
+    if (!VirtualProtect(site, (SIZE_T)len, PAGE_EXECUTE_READWRITE, &old)) {
+        return;
+    }
+    memcpy(site, saved, (size_t)len);
+    DWORD now = 0;
+    VirtualProtect(site, (SIZE_T)len, old, &now);
+    FlushInstructionCache(GetCurrentProcess(), site, (SIZE_T)len);
+}
+
+// The distance worker reads the hyperlane count of every id in a filled
+// pointer array. A removed id stays null. These sites are 9 or 10 bytes, so
+// the null test lives in a stub reached by a 5-byte jump.
+static int install_lane_holes(void) {
+    int count = g_bind.hole_count;
+    if (count < 1 || count > 4) {
+        return 0;
+    }
+    uint8_t *page = alloc_near(g_bind.hole_site[0]);
+    if (!page) {
+        return 0;
+    }
+    uint8_t *stubs[4] = {0};
+    int used = 0;
+    int ready = 1;
+    for (int i = 0; i < count; i++) {
+        int reg = g_bind.hole_reg[i];
+        int len = g_bind.hole_len[i];
+        uint8_t *site = g_bind.hole_site[i];
+        uint8_t *skip = g_bind.hole_skip[i];
+        uint8_t *next = g_bind.hole_next[i];
+        if (!site || !skip || !next || reg < 0 || reg > 15 || reg == 4 || len < 5 || len > 16 ||
+            site[len - 2] != 0x74 || used + 32 > 4096) {
+            ready = 0;
+            break;
+        }
+        int wrote = write_hole_stub(page + used, reg, skip, next);
+        if (wrote <= 0) {
+            ready = 0;
+            break;
+        }
+        int32_t rel = 0;
+        if (!fit_rel32(site + 5, page + used, &rel)) {
+            ready = 0;
+            break;
+        }
+        stubs[i] = page + used;
+        used = (used + wrote + 15) & ~15;
+    }
+    DWORD old = 0;
+    if (!ready || !VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return 0;
+    }
+    FlushInstructionCache(GetCurrentProcess(), page, 4096);
+    uint8_t saved[4][16];
+    int patched = 0;
+    for (int i = 0; i < count; i++) {
+        int len = g_bind.hole_len[i];
+        memcpy(saved[i], g_bind.hole_site[i], (size_t)len);
+        if (!patch_rel32(g_bind.hole_site[i], len, stubs[i])) {
+            for (int j = 0; j < patched; j++) {
+                restore_site(g_bind.hole_site[j], saved[j], g_bind.hole_len[j]);
+            }
+            VirtualFree(page, 0, MEM_RELEASE);
+            return 0;
+        }
+        patched++;
+    }
+    return count;
+}
+
+// A null object cannot take either branch: both read it. Clear the output
+// slot for this index and go to the loop step. edi is the index, rsi the output.
+static int write_slot_stub(uint8_t *stub, int reg, uint8_t *step, uint8_t *skip, uint8_t *next) {
+    if (reg < 8 || reg > 15) {
+        return 0;
+    }
+    int low = reg - 8;
+    const int cmp_at = 25;
+    stub[0] = 0x4D;
+    stub[1] = 0x85;
+    stub[2] = (uint8_t)(0xC0 + low * 9);
+    stub[3] = 0x75;
+    stub[4] = (uint8_t)(cmp_at - 5);
+    stub[5] = 0x8B;
+    stub[6] = 0xC7;
+    stub[7] = 0x25;
+    stub[8] = 0xFF;
+    stub[9] = 0xFF;
+    stub[10] = 0xFF;
+    stub[11] = 0x00;
+    static const uint8_t store[] = {0x48, 0xC7, 0x04, 0xC6, 0x00, 0x00, 0x00, 0x00};
+    memcpy(stub + 12, store, sizeof(store));
+    int32_t rel_step = 0;
+    int32_t rel_skip = 0;
+    int32_t rel_next = 0;
+    if (!fit_rel32(stub + 25, step, &rel_step) || !fit_rel32(stub + 39, skip, &rel_skip) ||
+        !fit_rel32(stub + 44, next, &rel_next)) {
+        return 0;
+    }
+    stub[20] = 0xE9;
+    memcpy(stub + 21, &rel_step, 4);
+    stub[25] = 0x41;
+    stub[26] = 0x83;
+    stub[27] = (uint8_t)(0xB8 + low);
+    stub[28] = 0xBC;
+    stub[29] = 0x05;
+    stub[30] = 0x00;
+    stub[31] = 0x00;
+    stub[32] = 0x00;
+    stub[33] = 0x0F;
+    stub[34] = 0x85;
+    memcpy(stub + 35, &rel_skip, 4);
+    stub[39] = 0xE9;
+    memcpy(stub + 40, &rel_next, 4);
+    return 44;
+}
+
+static int install_slot_holes(void) {
+    int count = g_bind.slot_count;
+    if (count < 1 || count > 4) {
+        return 0;
+    }
+    uint8_t *page = alloc_near(g_bind.slot_site[0]);
+    if (!page) {
+        return 0;
+    }
+    uint8_t *stubs[4] = {0};
+    int used = 0;
+    int ready = 1;
+    for (int i = 0; i < count; i++) {
+        int reg = g_bind.slot_reg[i];
+        int len = g_bind.slot_len[i];
+        uint8_t *site = g_bind.slot_site[i];
+        uint8_t *skip = g_bind.slot_skip[i];
+        uint8_t *next = g_bind.slot_next[i];
+        uint8_t *step = g_bind.slot_step[i];
+        if (!site || !skip || !next || !step || reg < 8 || reg > 15 || len < 11 || len > 16 || site[len - 6] != 0x0F ||
+            site[len - 5] != 0x85 || used + 64 > 4096) {
+            ready = 0;
+            break;
+        }
+        int wrote = write_slot_stub(page + used, reg, step, skip, next);
+        if (wrote <= 0) {
+            ready = 0;
+            break;
+        }
+        int32_t rel = 0;
+        if (!fit_rel32(site + 5, page + used, &rel)) {
+            ready = 0;
+            break;
+        }
+        stubs[i] = page + used;
+        used = (used + wrote + 15) & ~15;
+    }
+    DWORD old = 0;
+    if (!ready || !VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return 0;
+    }
+    FlushInstructionCache(GetCurrentProcess(), page, 4096);
+    uint8_t saved[4][16];
+    int patched = 0;
+    for (int i = 0; i < count; i++) {
+        int len = g_bind.slot_len[i];
+        memcpy(saved[i], g_bind.slot_site[i], (size_t)len);
+        if (!patch_rel32(g_bind.slot_site[i], len, stubs[i])) {
+            for (int j = 0; j < patched; j++) {
+                restore_site(g_bind.slot_site[j], saved[j], g_bind.slot_len[j]);
+            }
+            VirtualFree(page, 0, MEM_RELEASE);
+            return 0;
+        }
+        patched++;
+    }
+    return count;
 }
 
 static void install_hooks(void) {
@@ -990,6 +1477,7 @@ static void install_hooks(void) {
     if (g_bind.have_static && g_bind.static_empires && g_bind.steal_static >= 14) {
         static_tramp = make_tramp(g_bind.static_empires, g_bind.steal_static);
     }
+    void *reorder_stub = make_reorder_stub((void *)hooked_reorder_c);
     if (!g_tramp_page) {
         log_line("stayed out: hook page");
         return;
@@ -999,7 +1487,8 @@ static void install_hooks(void) {
         log_line("stayed out: hook page");
         return;
     }
-    if (!reorder_tramp || !patch_site(g_bind.reorder, (void *)hooked_reorder, g_bind.steal_reorder)) {
+    FlushInstructionCache(GetCurrentProcess(), g_tramp_page, 4096);
+    if (!reorder_tramp || !reorder_stub || !patch_site(g_bind.reorder, reorder_stub, g_bind.steal_reorder)) {
         log_line("stayed out: reorder hook");
         return;
     }
@@ -1009,6 +1498,15 @@ static void install_hooks(void) {
     } else if (g_bind.have_static) {
         log_line("static hook stayed off");
         g_bind.have_static = 0;
+    }
+    g_holes_on = 0;
+    int lanes = install_lane_holes();
+    int slots = lanes > 0 ? install_slot_holes() : 0;
+    if (lanes > 0 && slots > 0) {
+        g_holes_on = 1;
+        log_fmt("start star delete guard %d", lanes + slots, 0, 0);
+    } else {
+        log_line("start star delete guard stayed off");
     }
     log_line("start map ready");
 }

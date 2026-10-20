@@ -1,6 +1,6 @@
 # New star as a home
 
-Mac is fixed. The user confirmed on 2026-10-20 that putting an empire home on a star the map just added no longer crashes. Windows is not fixed. The same bug is in this exe. Do not turn star moves on while doing this. Do not turn add and remove off. Add and remove stay.
+Mac is fixed. The user confirmed on 2026-10-20 that putting an empire home on a star the map just added no longer crashes. Windows now does that same grow in the reorder hook. A 2026-10-20 game logged `start planet lists 590 to 591` with the human home on the added star and reached Play. Deleting a default star is a separate crash. See `DELETE-STAR.md`. Do not turn star moves on. Do not turn add and remove off. Add and remove stay.
 
 Read this before editing `win/galaxy.c` or `win/bind.c`. The Mac implementation is `fit_planet_lists` and `cheat_reorder_c` in `galaxy.mm`, and `find_planet_lists` in `bind.c`.
 

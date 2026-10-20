@@ -386,7 +386,8 @@ static int reorder_visit(uint32_t rva, const X64Insn *insn, void *ctx) {
     return 1;
 }
 
-static int find_reorder(const Image *image, uint32_t begin, uint32_t end, uint32_t *target, int *meta) {
+static int find_reorder(const Image *image, uint32_t begin, uint32_t end, uint32_t *target, int *meta,
+                          uint32_t *site) {
     uint32_t at = begin;
     X64Insn window[20];
     uint32_t wrva[20];
@@ -394,6 +395,7 @@ static int find_reorder(const Image *image, uint32_t begin, uint32_t end, uint32
     int hits = 0;
     int found_meta = -1;
     uint32_t found = 0;
+    uint32_t found_site = 0;
     while (at < end) {
         const uint8_t *p = rva_ptr(image, at, 1);
         if (!p) {
@@ -441,6 +443,7 @@ static int find_reorder(const Image *image, uint32_t begin, uint32_t end, uint32
                 hits++;
                 found = rel_target(at, &insn);
                 found_meta = home_reg;
+                found_site = at;
             }
         }
         at += (uint32_t)len;
@@ -451,6 +454,7 @@ static int find_reorder(const Image *image, uint32_t begin, uint32_t end, uint32
     }
     *target = found;
     *meta = found_meta;
+    *site = found_site;
     (void)reorder_visit;
     return 1;
 }
@@ -1239,6 +1243,122 @@ static uint8_t *based(uint32_t rva, uintptr_t base) {
     return (uint8_t *)(base + rva);
 }
 
+// A removed star is gone from the id list, so the id-indexed object array keeps
+// a null there. These checks then read that object's hyperlane count.
+// More than four matches leaves the count at zero so nothing is patched.
+static void find_lane_holes(const Image *image, uintptr_t base, StartmapBind *out) {
+    out->hole_count = 0;
+    if (!image->text_off || image->text_size < 32 || image->text_off + image->text_size > image->size) {
+        return;
+    }
+    const uint8_t *text = image->file + image->text_off;
+    uint32_t size = image->text_size;
+    uint32_t off = 0;
+    X64Insn prev;
+    int prev_ok = 0;
+    memset(&prev, 0, sizeof(prev));
+    int hits = 0;
+    while (off + 16 < size) {
+        X64Insn in;
+        int len = x64_decode(text + off, 15, &in);
+        if (len <= 0) {
+            off++;
+            prev_ok = 0;
+            continue;
+        }
+        int lane = in.op == X64_CMP && in.mem && in.disp == 0x59C && in.width == 4 && in.imm == 0 && in.base >= 0 &&
+                   in.base != 4 && in.index < 0;
+        int from_array = prev_ok && prev.op == X64_MOV && prev.width == 8 && prev.mem && prev.dst == in.base &&
+                         prev.index >= 0 && prev.scale == 8;
+        if (lane && from_array && off + (uint32_t)len + 2 <= size && text[off + len] == 0x74 && hits < 4) {
+            uint32_t rva = image->text_rva + off;
+            int8_t rel = (int8_t)text[off + len + 1];
+            uint32_t jz_at = rva + (uint32_t)len;
+            out->hole_site[hits] = based(rva, base);
+            out->hole_skip[hits] = based(jz_at + 2 + (uint32_t)(int32_t)rel, base);
+            out->hole_next[hits] = based(jz_at + 2, base);
+            out->hole_reg[hits] = in.base;
+            out->hole_len[hits] = len + 2;
+            hits++;
+        } else if (lane && from_array && off + (uint32_t)len < size && text[off + len] == 0x74) {
+            hits++;
+        }
+        prev = in;
+        prev_ok = 1;
+        off += (uint32_t)len;
+    }
+    out->hole_count = hits > 0 && hits <= 4 ? hits : 0;
+}
+
+// The object pointer is loaded, then a field at +0x5BC is compared. The
+// taken and untaken branches both read the object. The bytes after the taken
+// branch clear one output slot and then advance the loop. A null uses that
+// advance, after clearing the same slot by the loop index.
+static void find_null_slots(const Image *image, uintptr_t base, StartmapBind *out) {
+    out->slot_count = 0;
+    if (!image->text_off || image->text_size < 32 || image->text_off + image->text_size > image->size) {
+        return;
+    }
+    static const uint8_t clear_slot[] = {
+        0x41, 0x8B, 0x45, 0x08, 0x25, 0xFF, 0xFF, 0xFF, 0x00, 0x48, 0xC7, 0x04, 0xC6, 0x00, 0x00, 0x00, 0x00,
+    };
+    const uint8_t *text = image->file + image->text_off;
+    uint32_t size = image->text_size;
+    uint32_t off = 0;
+    X64Insn hist[4];
+    int filled = 0;
+    int hits = 0;
+    memset(hist, 0, sizeof(hist));
+    while (off + 16 < size) {
+        X64Insn in;
+        int len = x64_decode(text + off, 15, &in);
+        if (len <= 0) {
+            off++;
+            filled = 0;
+            continue;
+        }
+        int cmp = in.op == X64_CMP && in.mem && in.disp == 0x5BC && in.width == 4 && in.imm == 0 && in.base == 13 &&
+                  in.index < 0;
+        int mov_rax = filled == 4 && hist[0].op == X64_MOV && hist[0].width == 8 && hist[0].dst == 0 && hist[0].mem &&
+                      hist[0].base == 8 && hist[0].disp == 8 && hist[0].index < 0;
+        int mov_obj = filled == 4 && hist[1].op == X64_MOV && hist[1].width == 8 && hist[1].dst == 13 && hist[1].mem &&
+                      hist[1].base == 14 && hist[1].index == 0 && hist[1].scale == 1 && hist[1].disp == 0;
+        int mov_glob = filled == 4 && hist[2].op == X64_MOV && hist[2].width == 8 && hist[2].dst == 12 && hist[2].rip;
+        int mov_rbx = filled == 4 && hist[3].op == X64_MOV && hist[3].width == 8 && !hist[3].mem && hist[3].dst == 3 &&
+                      hist[3].src == 1;
+        int shaped = cmp && mov_rax && mov_obj && mov_glob && mov_rbx && off + (uint32_t)len + 6 <= size &&
+                     text[off + (uint32_t)len] == 0x0F && text[off + (uint32_t)len + 1] == 0x85;
+        if (shaped && hits < 4) {
+            uint32_t rva = image->text_rva + off;
+            uint32_t jne_at = rva + (uint32_t)len;
+            uint32_t rel_at = off + (uint32_t)len + 2;
+            uint32_t rel_u = (uint32_t)text[rel_at] | ((uint32_t)text[rel_at + 1] << 8) |
+                             ((uint32_t)text[rel_at + 2] << 16) | ((uint32_t)text[rel_at + 3] << 24);
+            uint32_t taken = jne_at + 6 + rel_u;
+            const uint8_t *clear = rva_ptr(image, taken, (uint32_t)sizeof(clear_slot));
+            if (clear && memcmp(clear, clear_slot, sizeof(clear_slot)) == 0) {
+                out->slot_site[hits] = based(rva, base);
+                out->slot_skip[hits] = based(taken, base);
+                out->slot_next[hits] = based(jne_at + 6, base);
+                out->slot_step[hits] = based(taken + (uint32_t)sizeof(clear_slot), base);
+                out->slot_reg[hits] = in.base;
+                out->slot_len[hits] = len + 6;
+                hits++;
+            }
+        } else if (shaped) {
+            hits++;
+        }
+        if (filled < 4) {
+            hist[filled++] = in;
+        } else {
+            memmove(hist, hist + 1, 3 * sizeof(hist[0]));
+            hist[3] = in;
+        }
+        off += (uint32_t)len;
+    }
+    out->slot_count = hits > 0 && hits <= 4 ? hits : 0;
+}
+
 typedef struct {
     uint32_t rva;
     X64Insn in;
@@ -1492,6 +1612,307 @@ static void find_added_star(const Image *image, uintptr_t base, uint32_t db_rva,
     free(ins);
 }
 
+// A register the reorder stub can push and pop. Volatile registers still hold
+// the caller's value on entry, but the count argument already occupies r8.
+static int meta_reg_copyable(int reg) {
+    return reg == 3 || reg == 5 || reg == 6 || reg == 7 || (reg >= 12 && reg <= 15);
+}
+
+static int writes_reg(const X64Insn *insn, int reg) {
+    if (reg < 0 || reg > 15) {
+        return 0;
+    }
+    if (insn->op == X64_CALL) {
+        return reg == 0 || reg == 1 || reg == 2 || (reg >= 8 && reg <= 11);
+    }
+    if (insn->dst != reg) {
+        return 0;
+    }
+    if (insn->op == X64_TEST || insn->op == X64_CMP || insn->op == X64_JMP || insn->op == X64_JCC) {
+        return 0;
+    }
+    return 1;
+}
+
+static void step_meta(uint8_t *live, const X64Insn *insn) {
+    if (insn->op == X64_CALL) {
+        live[0] = 0;
+        live[1] = 0;
+        live[2] = 0;
+        live[8] = 0;
+        live[9] = 0;
+        live[10] = 0;
+        live[11] = 0;
+        return;
+    }
+    if (insn->op == X64_MOV && !insn->mem && insn->width == 8 && insn->dst >= 0 && insn->dst < 16 && insn->src >= 0 &&
+        insn->src < 16) {
+        live[insn->dst] = live[insn->src];
+        return;
+    }
+    if (writes_reg(insn, insn->dst)) {
+        live[insn->dst] = 0;
+    }
+}
+
+typedef struct {
+    uint32_t rva;
+    X64Insn in;
+    Flow flow;
+    uint8_t meta[16];
+} GrowSnap;
+
+static void push_snap(GrowSnap *win, int *wn, uint32_t rva, const X64Insn *insn, const Flow *flow,
+                      const uint8_t *meta) {
+    if (*wn == 32) {
+        memmove(win, win + 1, 31 * sizeof(GrowSnap));
+        *wn = 31;
+    }
+    win[*wn].rva = rva;
+    win[*wn].in = *insn;
+    win[*wn].flow = *flow;
+    memcpy(win[*wn].meta, meta, 16);
+    (*wn)++;
+}
+
+// this is lea rcx, [live metadata + imm]. edx is the system count, either
+// through the game global or as a rip-relative load of that word.
+static int match_planet_grow(const GrowSnap *win, int wn, uint32_t game_rva, ptrdiff_t count_disp, int *imm) {
+    int have_lea = 0;
+    int have_count = 0;
+    int found = 0;
+    for (int i = wn - 1; i >= 0; i--) {
+        const X64Insn *in = &win[i].in;
+        if (in->op == X64_CALL) {
+            break;
+        }
+        if (!have_lea && in->op == X64_LEA && in->mem && in->index < 0 && in->dst == 1 && in->base >= 0 &&
+            in->base < 16 && in->disp > 0 && in->disp < 0x200 && (in->disp % 8) == 0 && win[i].meta[in->base]) {
+            int killed = 0;
+            for (int k = i + 1; k < wn; k++) {
+                if (writes_reg(&win[k].in, 1)) {
+                    killed = 1;
+                }
+            }
+            if (!killed) {
+                have_lea = 1;
+                found = in->disp;
+            }
+        }
+        if (!have_count && in->op == X64_MOV && in->mem && in->width == 4 && in->dst == 2) {
+            int is_count = 0;
+            if (in->rip && rip_target(win[i].rva, in) == game_rva + (uint32_t)count_disp) {
+                is_count = 1;
+            }
+            if (!in->rip && in->index < 0 && in->disp == (int)count_disp && in->base >= 0 && in->base < 16 &&
+                win[i].flow.global_of[in->base] && win[i].flow.global_rva[in->base] == game_rva) {
+                is_count = 1;
+            }
+            int killed = 0;
+            for (int k = i + 1; k < wn; k++) {
+                if (writes_reg(&win[k].in, 2)) {
+                    killed = 1;
+                }
+            }
+            if (!killed && is_count) {
+                have_count = 1;
+            }
+        }
+    }
+    if (!have_lea || !have_count) {
+        return 0;
+    }
+    *imm = found;
+    return 1;
+}
+
+// A qword load of the planet-list data pointer before reorder means the game
+// cached the buffer. Growing would free it out from under that register.
+static int cached_planet_data(const Image *image, uint32_t begin, uint32_t end, int planet_off) {
+    uint8_t meta[16];
+    uint8_t arr[16];
+    memset(meta, 0, sizeof(meta));
+    memset(arr, 0, sizeof(arr));
+    meta[8] = 1;
+    uint32_t at = begin;
+    while (at < end) {
+        const uint8_t *p = rva_ptr(image, at, 1);
+        if (!p) {
+            return 1;
+        }
+        uint32_t room = end - at;
+        if (room > 15) {
+            room = 15;
+        }
+        X64Insn insn;
+        int len = x64_decode(p, (int)room, &insn);
+        if (len <= 0) {
+            return 1;
+        }
+        if (insn.op == X64_MOV && insn.mem && insn.index < 0 && insn.width == 8 && insn.base >= 0 && insn.base < 16) {
+            if (meta[insn.base] && insn.disp == planet_off + 8) {
+                return 1;
+            }
+            if (arr[insn.base] && insn.disp == 8) {
+                return 1;
+            }
+        }
+        if (insn.op == X64_CALL) {
+            meta[0] = meta[1] = meta[2] = 0;
+            meta[8] = meta[9] = meta[10] = meta[11] = 0;
+            arr[0] = arr[1] = arr[2] = 0;
+            arr[8] = arr[9] = arr[10] = arr[11] = 0;
+        } else if (insn.op == X64_MOV && !insn.mem && insn.width == 8 && insn.dst >= 0 && insn.dst < 16 &&
+                   insn.src >= 0 && insn.src < 16) {
+            meta[insn.dst] = meta[insn.src];
+            arr[insn.dst] = arr[insn.src];
+        } else if (insn.op == X64_LEA && insn.mem && insn.index < 0 && insn.dst >= 0 && insn.dst < 16 &&
+                   insn.base >= 0 && insn.base < 16 && meta[insn.base] && insn.disp == planet_off) {
+            arr[insn.dst] = 1;
+            meta[insn.dst] = 0;
+        } else if (writes_reg(&insn, insn.dst)) {
+            meta[insn.dst] = 0;
+            arr[insn.dst] = 0;
+        }
+        at += (uint32_t)len;
+    }
+    return 0;
+}
+
+// One resize of the per-star planet lists before reorder. Zero or two leaves
+// the grow unset. The metadata register has to still be the one copied from r8.
+static int find_planet_lists(const Image *image, uint32_t begin, uint32_t end, uint32_t reorder_site, int meta_reg,
+                             uint32_t game_rva, ptrdiff_t count_disp, uint32_t *grow, int *offset) {
+    if (!reorder_site || reorder_site <= begin || reorder_site >= end || !meta_reg_copyable(meta_reg) || !game_rva ||
+        count_disp <= 0) {
+        return 0;
+    }
+    GrowSnap win[32];
+    int wn = 0;
+    Flow flow;
+    memset(&flow, 0, sizeof(flow));
+    uint8_t meta[16];
+    memset(meta, 0, sizeof(meta));
+    meta[8] = 1;
+    int matches = 0;
+    int found_imm = 0;
+    uint32_t found_tgt = 0;
+    int saw_site = 0;
+    int live = 0;
+    uint32_t at = begin;
+    while (at < end) {
+        if (at == reorder_site) {
+            saw_site = 1;
+            live = meta[meta_reg];
+            break;
+        }
+        const uint8_t *p = rva_ptr(image, at, 1);
+        if (!p) {
+            return 0;
+        }
+        uint32_t room = end - at;
+        if (room > 15) {
+            room = 15;
+        }
+        X64Insn insn;
+        int len = x64_decode(p, (int)room, &insn);
+        if (len <= 0) {
+            return 0;
+        }
+        if (insn.op == X64_CALL && insn.rel) {
+            int imm = 0;
+            if (match_planet_grow(win, wn, game_rva, count_disp, &imm)) {
+                uint32_t tgt = rel_target(at, &insn);
+                if (matches > 0 && (found_imm != imm || found_tgt != tgt)) {
+                    return 0;
+                }
+                found_imm = imm;
+                found_tgt = tgt;
+                matches++;
+            }
+        }
+        push_snap(win, &wn, at, &insn, &flow, meta);
+        flow_step(&flow, at, &insn);
+        step_meta(meta, &insn);
+        at += (uint32_t)len;
+    }
+    if (!saw_site || !live || matches != 1 || found_imm <= 0) {
+        return 0;
+    }
+    if (cached_planet_data(image, begin, reorder_site, found_imm)) {
+        return 0;
+    }
+    *grow = found_tgt;
+    *offset = found_imm;
+    return 1;
+}
+
+static int count_resize_shapes(const Image *image, uint32_t begin, uint32_t end, int entry_reg, uint32_t game_rva,
+                               ptrdiff_t count_disp, uint32_t grow, int planet_off) {
+    GrowSnap win[32];
+    int wn = 0;
+    Flow flow;
+    memset(&flow, 0, sizeof(flow));
+    uint8_t meta[16];
+    memset(meta, 0, sizeof(meta));
+    if (entry_reg >= 0 && entry_reg < 16) {
+        meta[entry_reg] = 1;
+    }
+    int matches = 0;
+    uint32_t at = begin;
+    while (at < end) {
+        const uint8_t *p = rva_ptr(image, at, 1);
+        if (!p) {
+            return -1;
+        }
+        uint32_t room = end - at;
+        if (room > 15) {
+            room = 15;
+        }
+        X64Insn insn;
+        int len = x64_decode(p, (int)room, &insn);
+        if (len <= 0) {
+            return -1;
+        }
+        if (insn.op == X64_CALL && insn.rel && rel_target(at, &insn) == grow) {
+            int imm = 0;
+            if (match_planet_grow(win, wn, game_rva, count_disp, &imm) && imm == planet_off) {
+                matches++;
+            }
+        }
+        push_snap(win, &wn, at, &insn, &flow, meta);
+        flow_step(&flow, at, &insn);
+        step_meta(meta, &insn);
+        at += (uint32_t)len;
+    }
+    return matches;
+}
+
+static int count_calls_to(const Image *image, uint32_t begin, uint32_t end, uint32_t target) {
+    int hits = 0;
+    uint32_t at = begin;
+    while (at < end) {
+        const uint8_t *p = rva_ptr(image, at, 1);
+        if (!p) {
+            return -1;
+        }
+        uint32_t room = end - at;
+        if (room > 15) {
+            room = 15;
+        }
+        X64Insn insn;
+        int len = x64_decode(p, (int)room, &insn);
+        if (len <= 0) {
+            return -1;
+        }
+        if (insn.op == X64_CALL && insn.rel && rel_target(at, &insn) == target) {
+            hits++;
+        }
+        at += (uint32_t)len;
+    }
+    return hits;
+}
+
 int startmap_bind(const char *path, uintptr_t base, const char *skip, StartmapBind *out) {
     memset(out, 0, sizeof(*out));
     set_reason("not bound");
@@ -1510,8 +1931,9 @@ int startmap_bind(const char *path, uintptr_t base, const char *skip, StartmapBi
         return 0;
     }
     uint32_t reorder = 0;
+    uint32_t reorder_site = 0;
     int meta = -1;
-    if (!find_reorder(&image, init_b, init_e, &reorder, &meta)) {
+    if (!find_reorder(&image, init_b, init_e, &reorder, &meta, &reorder_site)) {
         set_reason("reorder shape missing");
         close_image(&image);
         return 0;
@@ -1590,6 +2012,23 @@ int startmap_bind(const char *path, uintptr_t base, const char *skip, StartmapBi
     out->have_lanes = have_lanes;
     out->have_humans = have_human;
     find_added_star(&image, base, db_rva, out);
+    out->meta_reg = meta;
+    uint32_t grow_rva = 0;
+    int planet_off = 0;
+    ptrdiff_t count_disp = out->system_array + out->array_count;
+    int have_grow = find_planet_lists(&image, init_b, init_e, reorder_site, meta, game_rva, count_disp, &grow_rva,
+                                      &planet_off);
+    out->grow_planet_lists = have_grow ? based(grow_rva, base) : NULL;
+    out->planet_lists = have_grow ? planet_off : 0;
+    int static_calls = have_static ? count_calls_to(&image, static_b, static_e, reorder) : 0;
+    out->static_calls_reorder = static_calls > 0;
+    out->static_resizes = 0;
+    if (have_static && have_grow) {
+        int shapes = count_resize_shapes(&image, static_b, static_e, 2, game_rva, count_disp, grow_rva, planet_off);
+        out->static_resizes = shapes == 1;
+    }
+    find_lane_holes(&image, base, out);
+    find_null_slots(&image, base, out);
     set_reason("ok");
     close_image(&image);
     return 1;
@@ -1664,6 +2103,49 @@ int main(int argc, char **argv) {
     bad += expect_off("array_cap", bind.array_cap, 0x10);
     bad += expect_off("star_class", bind.star_class, 0x430);
     bad += expect_off("coord_at", bind.coord_at, 0x408);
+    bad += expect_ptr("grow", bind.grow_planet_lists, 0x14098ee00);
+    bad += expect_off("planet_lists", bind.planet_lists, 0x18);
+    bad += expect_off("meta_reg", bind.meta_reg, 14);
+    if (!bind.static_resizes) {
+        printf("FAIL static resize missing\n");
+        bad++;
+    } else {
+        printf("ok static_resizes\n");
+    }
+    bad += expect_off("static_calls_reorder", bind.static_calls_reorder, 0);
+    if (bind.hole_count != 3) {
+        printf("FAIL hole_count %d\n", bind.hole_count);
+        bad++;
+    } else {
+        printf("ok hole_count 3\n");
+        bad += expect_ptr("hole0", bind.hole_site[0], 0x140A539D8);
+        bad += expect_ptr("hole1", bind.hole_site[1], 0x140A543BC);
+        bad += expect_ptr("hole2", bind.hole_site[2], 0x140A55DD0);
+        bad += expect_ptr("hole0_skip", bind.hole_skip[0], 0x140A53A3A);
+        bad += expect_ptr("hole1_skip", bind.hole_skip[1], 0x140A5440B);
+        bad += expect_ptr("hole2_skip", bind.hole_skip[2], 0x140A55E20);
+        bad += expect_ptr("hole0_next", bind.hole_next[0], 0x140A539E1);
+        bad += expect_ptr("hole1_next", bind.hole_next[1], 0x140A543C6);
+        bad += expect_ptr("hole2_next", bind.hole_next[2], 0x140A55DDA);
+        bad += expect_off("hole0_reg", bind.hole_reg[0], 2);
+        bad += expect_off("hole1_reg", bind.hole_reg[1], 8);
+        bad += expect_off("hole2_reg", bind.hole_reg[2], 8);
+        bad += expect_off("hole0_len", bind.hole_len[0], 9);
+        bad += expect_off("hole1_len", bind.hole_len[1], 10);
+        bad += expect_off("hole2_len", bind.hole_len[2], 10);
+    }
+    if (bind.slot_count != 1) {
+        printf("FAIL slot_count %d\n", bind.slot_count);
+        bad++;
+    } else {
+        printf("ok slot_count 1\n");
+        bad += expect_ptr("slot0", bind.slot_site[0], 0x140A53EC2);
+        bad += expect_ptr("slot0_skip", bind.slot_skip[0], 0x140A53F97);
+        bad += expect_ptr("slot0_next", bind.slot_next[0], 0x140A53ED0);
+        bad += expect_ptr("slot0_step", bind.slot_step[0], 0x140A53FA8);
+        bad += expect_off("slot0_reg", bind.slot_reg[0], 13);
+        bad += expect_off("slot0_len", bind.slot_len[0], 14);
+    }
     if (bind.id_mask != 0xffffff || !bind.have_static || !bind.have_lanes || !bind.have_humans || !bind.have_create ||
         bind.steal_reorder < 14 || bind.steal_static < 14) {
         printf("FAIL flags mask %x static %d lanes %d human %d create %d steal %d %d\n", bind.id_mask,
