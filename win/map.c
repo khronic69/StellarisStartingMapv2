@@ -8,12 +8,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum { kHidden = 4, kLegendRow = 40 };
+enum { kShapeSquare = 0, kShapeDiamond = 1, kShapeSnowflake = 2 };
 static const double kGalaxyLimit = (double)0x2FAF080;
+static const double kPi = 3.14159265358979323846;
 
 static MapModel *g_model;
 static int g_selected;
@@ -47,6 +50,26 @@ static RECT g_empire_btn;
 static RECT g_lane_btn;
 static RECT g_star_btn;
 static RECT g_done_btn;
+static RECT g_hub_gen_btn;
+static RECT g_hub_shape_btn;
+static RECT g_hub_ratio_btn;
+static RECT g_hub_bridge_btn;
+static RECT g_hub_fe_btn;
+static RECT g_hub_grid_btn;
+static RECT g_hub_ring_btn;
+static RECT g_hub_dist_btn;
+
+static int g_hub_shape = kShapeSquare;
+static int g_hub_grid = 0; /* grid spacing selector: 20, 15, 10 */
+static int g_hub_ring_spacing = 120; /* outer ring radius in game units */
+static int g_hub_cluster_distance = 230; /* player cluster center radius */
+static int g_hub_ratio_pct = 20;
+static int g_hub_bridges = 0;
+static int g_hub_fallen = 0;
+static int g_hub_applied = 0;
+static uint64_t g_hub_seed = 0;
+static int g_hub_fe_stars[16];
+static int g_hub_fe_count = 0;
 
 static int point_in(const RECT *rect, int x, int y) {
     return x >= rect->left && x < rect->right && y >= rect->top && y < rect->bottom;
@@ -193,11 +216,23 @@ static int remove_star(int index) {
     if (!g_model->stars[index].added) {
         g_model->stars[index].deleted = 1;
         strip_edges(index, 0);
+        for (int i = 0; i < g_hub_fe_count; i++) {
+            if (g_hub_fe_stars[i] == index) {
+                g_hub_fe_stars[i] = -1;
+            }
+        }
         return 1;
     }
     strip_edges(index, 1);
     for (int i = 0; i < g_model->empire_count; i++) {
         shift_ref(&g_model->empires[i].home, index);
+    }
+    for (int i = 0; i < g_hub_fe_count; i++) {
+        if (g_hub_fe_stars[i] == index) {
+            g_hub_fe_stars[i] = -1;
+        } else {
+            shift_ref(&g_hub_fe_stars[i], index);
+        }
     }
     if (g_lane_from > index) {
         g_lane_from--;
@@ -233,6 +268,475 @@ static int add_star(double x, double y) {
     star->added = 1;
     g_model->star_count++;
     return star->index;
+}
+
+typedef struct {
+    int *stars;
+    int count;
+    double cx;
+    double cy;
+    double ux;
+    double uy;
+    double radius;
+    int is_hub;
+} HubGroup;
+
+typedef struct {
+    int a;
+    int b;
+    double d2;
+} HubCand;
+
+static uint64_t hub_next_u64(uint64_t *state) {
+    uint64_t x = *state;
+    if (x == 0) {
+        x = 0x9E3779B97F4A7C15ULL;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+static double hub_rand01(uint64_t *state) {
+    return (double)(hub_next_u64(state) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double hub_rand_sym(uint64_t *state) {
+    return hub_rand01(state) * 2.0 - 1.0;
+}
+
+static int hub_cand_cmp(const void *va, const void *vb) {
+    const HubCand *a = (const HubCand *)va;
+    const HubCand *b = (const HubCand *)vb;
+    if (a->d2 < b->d2) return -1;
+    if (a->d2 > b->d2) return 1;
+    return 0;
+}
+
+static double hub_dist2(int sa, int sb) {
+    double dx = g_model->stars[sa].x - g_model->stars[sb].x;
+    double dy = g_model->stars[sa].y - g_model->stars[sb].y;
+    return dx * dx + dy * dy;
+}
+
+static double cross2d(double ax, double ay, double bx, double by, double cx, double cy) {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+static int segs_intersect(int a, int b, int c, int d) {
+    if (a == c || a == d || b == c || b == d) {
+        return 0;
+    }
+    double ax = g_model->stars[a].x, ay = g_model->stars[a].y;
+    double bx = g_model->stars[b].x, by = g_model->stars[b].y;
+    double cx = g_model->stars[c].x, cy = g_model->stars[c].y;
+    double dx = g_model->stars[d].x, dy = g_model->stars[d].y;
+    double c1 = cross2d(ax, ay, bx, by, cx, cy);
+    double c2 = cross2d(ax, ay, bx, by, dx, dy);
+    double c3 = cross2d(cx, cy, dx, dy, ax, ay);
+    double c4 = cross2d(cx, cy, dx, dy, bx, by);
+    return ((c1 > 0 && c2 < 0) || (c1 < 0 && c2 > 0)) && ((c3 > 0 && c4 < 0) || (c3 < 0 && c4 > 0));
+}
+
+static void square_perimeter_point(double t, double half_side, double *out_x, double *out_y) {
+    t = t - floor(t);
+    double s = half_side;
+    double d = t * 4.0;
+    if (d < 1.0) {
+        *out_x = -s + 2.0 * s * d;
+        *out_y = s;
+    } else if (d < 2.0) {
+        *out_x = s;
+        *out_y = s - 2.0 * s * (d - 1.0);
+    } else if (d < 3.0) {
+        *out_x = s - 2.0 * s * (d - 2.0);
+        *out_y = -s;
+    } else {
+        *out_x = -s;
+        *out_y = -s + 2.0 * s * (d - 3.0);
+    }
+}
+
+static void populate_hub_group(const HubGroup *group, int is_petal, uint64_t *rng) {
+    int m = group->count;
+    if (m <= 0) {
+        return;
+    }
+    double r_use = group->radius;
+    double ux = group->ux;
+    double uy = group->uy;
+    double tx = -uy;
+    double ty = ux;
+    for (int k = 0; k < m; k++) {
+        int idx = group->stars[k];
+        double px = group->cx;
+        double py = group->cy;
+        if (!group->is_hub && k == 0) {
+            double back = (m > 1) ? r_use * 0.28 : 0.0;
+            px += ux * back + hub_rand_sym(rng) * r_use * 0.04;
+            py += uy * back + hub_rand_sym(rng) * r_use * 0.04;
+        } else {
+            double frac = group->is_hub ? ((double)k + 0.35) / (double)m : ((double)k + 0.35) / (double)m;
+            double r = r_use * sqrt(frac) * (0.86 + 0.22 * hub_rand01(rng));
+            double a = (double)k * 2.399963229728653 + hub_rand_sym(rng) * 0.35;
+            if (is_petal && !group->is_hub) {
+                double rad = r * cos(a) * 1.15;
+                double tan = r * sin(a) * 0.82;
+                px += ux * rad + tx * tan;
+                py += uy * rad + ty * tan;
+            } else {
+                px += r * cos(a);
+                py += r * sin(a);
+            }
+        }
+        g_model->stars[idx].x = clamp_coord(px);
+        g_model->stars[idx].y = clamp_coord(py);
+    }
+    if (m < 2) {
+        return;
+    }
+    double min_sep = r_use / (sqrt((double)m) * 1.35);
+    double min_sep2 = min_sep * min_sep;
+    for (int iter = 0; iter < 3; iter++) {
+        for (int a = 0; a < m; a++) {
+            int sa = group->stars[a];
+            for (int b = a + 1; b < m; b++) {
+                int sb = group->stars[b];
+                double dx = g_model->stars[sb].x - g_model->stars[sa].x;
+                double dy = g_model->stars[sb].y - g_model->stars[sa].y;
+                double d2 = dx * dx + dy * dy;
+                if (d2 >= min_sep2) {
+                    continue;
+                }
+                double d = sqrt(d2);
+                double nx = d > 1.0 ? dx / d : 1.0;
+                double ny = d > 1.0 ? dy / d : 0.0;
+                double push = (min_sep - d) * 0.5;
+                double wa = (!group->is_hub && a == 0) ? 0.25 : 0.5;
+                double wb = 1.0 - wa;
+                g_model->stars[sa].x -= nx * push * wa * 2.0;
+                g_model->stars[sa].y -= ny * push * wa * 2.0;
+                g_model->stars[sb].x += nx * push * wb * 2.0;
+                g_model->stars[sb].y += ny * push * wb * 2.0;
+            }
+        }
+        for (int a = 0; a < m; a++) {
+            int sa = group->stars[a];
+            double ox = g_model->stars[sa].x - group->cx;
+            double oy = g_model->stars[sa].y - group->cy;
+            double od = sqrt(ox * ox + oy * oy);
+            double limit = r_use * 1.08;
+            if (od > limit && od > 1.0) {
+                g_model->stars[sa].x = group->cx + ox * (limit / od);
+                g_model->stars[sa].y = group->cy + oy * (limit / od);
+            }
+            g_model->stars[sa].x = clamp_coord(g_model->stars[sa].x);
+            g_model->stars[sa].y = clamp_coord(g_model->stars[sa].y);
+        }
+    }
+}
+
+static void connect_hub_group(const HubGroup *group) {
+    int m = group->count;
+    if (m < 2) {
+        return;
+    }
+    int *in_mst = (int *)calloc((size_t)m, sizeof(int));
+    int *parent = (int *)malloc((size_t)m * sizeof(int));
+    double *best_d2 = (double *)malloc((size_t)m * sizeof(double));
+    int *deg = (int *)calloc((size_t)m, sizeof(int));
+    int local_cap = m * 4;
+    int *lf = (int *)malloc((size_t)local_cap * sizeof(int));
+    int *lt = (int *)malloc((size_t)local_cap * sizeof(int));
+    int local_n = 0;
+    if (!in_mst || !parent || !best_d2 || !deg || !lf || !lt) {
+        free(in_mst);
+        free(parent);
+        free(best_d2);
+        free(deg);
+        free(lf);
+        free(lt);
+        return;
+    }
+    for (int i = 0; i < m; i++) {
+        parent[i] = -1;
+        best_d2[i] = 1e30;
+    }
+    best_d2[0] = 0.0;
+    double sum_mst = 0.0;
+    double max_mst = 0.0;
+    for (int step = 0; step < m; step++) {
+        int u = -1;
+        for (int i = 0; i < m; i++) {
+            if (!in_mst[i] && (u < 0 || best_d2[i] < best_d2[u])) {
+                u = i;
+            }
+        }
+        if (u < 0) {
+            break;
+        }
+        in_mst[u] = 1;
+        if (parent[u] >= 0) {
+            int p = parent[u];
+            int su = group->stars[u];
+            int sp = group->stars[p];
+            if (add_edge(su, sp) && local_n < local_cap) {
+                lf[local_n] = u;
+                lt[local_n] = p;
+                local_n++;
+                deg[u]++;
+                deg[p]++;
+            }
+            double len = sqrt(best_d2[u]);
+            sum_mst += len;
+            if (len > max_mst) {
+                max_mst = len;
+            }
+        }
+        for (int v = 0; v < m; v++) {
+            if (in_mst[v]) {
+                continue;
+            }
+            double d2 = hub_dist2(group->stars[u], group->stars[v]);
+            if (d2 < best_d2[v]) {
+                best_d2[v] = d2;
+                parent[v] = u;
+            }
+        }
+    }
+    if (m >= 3) {
+        double avg_mst = sum_mst / (double)(m - 1);
+        double limit = avg_mst * 1.60;
+        if (max_mst > 0.0 && limit > max_mst * 1.35) {
+            limit = max_mst * 1.35;
+        }
+        double limit2 = limit * limit;
+        int cand_cap = m * 5;
+        HubCand *cands = (HubCand *)malloc((size_t)cand_cap * sizeof(HubCand));
+        int cand_n = 0;
+        if (cands) {
+            for (int a = 0; a < m; a++) {
+                HubCand near_list[5];
+                int nn = 0;
+                for (int b = a + 1; b < m; b++) {
+                    double d2 = hub_dist2(group->stars[a], group->stars[b]);
+                    if (d2 > limit2) {
+                        continue;
+                    }
+                    if (nn < 5) {
+                        near_list[nn].a = a;
+                        near_list[nn].b = b;
+                        near_list[nn].d2 = d2;
+                        nn++;
+                    } else {
+                        int worst = 0;
+                        for (int w = 1; w < 5; w++) {
+                            if (near_list[w].d2 > near_list[worst].d2) {
+                                worst = w;
+                            }
+                        }
+                        if (d2 < near_list[worst].d2) {
+                            near_list[worst].a = a;
+                            near_list[worst].b = b;
+                            near_list[worst].d2 = d2;
+                        }
+                    }
+                }
+                for (int k = 0; k < nn && cand_n < cand_cap; k++) {
+                    cands[cand_n++] = near_list[k];
+                }
+            }
+            if (cand_n > 1) {
+                qsort(cands, (size_t)cand_n, sizeof(HubCand), hub_cand_cmp);
+            }
+            for (int c = 0; c < cand_n && local_n < local_cap; c++) {
+                int a = cands[c].a;
+                int b = cands[c].b;
+                if (deg[a] >= 4 || deg[b] >= 4) {
+                    continue;
+                }
+                int sa = group->stars[a];
+                int sb = group->stars[b];
+                if (find_edge(g_model->edges, g_model->edge_count, sa, sb) >= 0) {
+                    continue;
+                }
+                int crosses = 0;
+                for (int e = 0; e < local_n; e++) {
+                    if (segs_intersect(sa, sb, group->stars[lf[e]], group->stars[lt[e]])) {
+                        crosses = 1;
+                        break;
+                    }
+                }
+                if (crosses) {
+                    continue;
+                }
+                if (add_edge(sa, sb)) {
+                    lf[local_n] = a;
+                    lt[local_n] = b;
+                    local_n++;
+                    deg[a]++;
+                    deg[b]++;
+                }
+            }
+            free(cands);
+        }
+    }
+    free(in_mst);
+    free(parent);
+    free(best_d2);
+    free(deg);
+    free(lf);
+    free(lt);
+}
+
+static void connect_closest_pair(const HubGroup *ga, const HubGroup *gb) {
+    if (ga->count <= 0 || gb->count <= 0) {
+        return;
+    }
+    int best_u = ga->stars[0];
+    int best_v = gb->stars[0];
+    double best_d2 = 1e30;
+    for (int i = 0; i < ga->count; i++) {
+        int u = ga->stars[i];
+        for (int j = 0; j < gb->count; j++) {
+            int v = gb->stars[j];
+            double d2 = hub_dist2(u, v);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_u = u;
+                best_v = v;
+            }
+        }
+    }
+    add_edge(best_u, best_v);
+}
+
+/* Structured cluster coordinates: all coordinates below are game units, then scaled. */
+#define HUB_SCALE 100000.0
+
+
+typedef struct { double x, y; } GridPt;
+static int grid_pt_cmp(const void *aa, const void *bb) {
+    const GridPt *a=(const GridPt*)aa, *b=(const GridPt*)bb;
+    if (a->x != b->x) return a->x > b->x ? -1 : 1; /* outer/back first */
+    if (fabs(a->y) != fabs(b->y)) return fabs(a->y) < fabs(b->y) ? -1 : 1;
+    return a->y < b->y ? -1 : (a->y > b->y ? 1 : 0);
+}
+static double current_grid_step(void) {
+    return g_hub_grid==0 ? 20.0 : (g_hub_grid==1 ? 15.0 : 10.0);
+}
+static int make_grid_points(GridPt *pts, int wanted, int shape) {
+    int n=0, limit=64; double step=current_grid_step();
+    if (!pts || wanted<=0) return 0;
+    /* Square and Diamond use the same square lattice, with Diamond rotated 45 degrees.
+       Snowflake uses a hexagonal lattice with six symmetric directions. */
+    for (int ring=0; ring<=limit && n<wanted; ring++) {
+        for (int i=-ring; i<=ring && n<wanted; i++) {
+            for (int j=-ring; j<=ring && n<wanted; j++) {
+                if(shape==kShapeSnowflake) {
+                    if(abs(i)>ring || abs(j)>ring || abs(i+j)>ring) continue;
+                    if(ring>0 && abs(i)!=ring && abs(j)!=ring && abs(i+j)!=ring) continue;
+                    pts[n].x=step*(i+j*0.5); pts[n].y=step*(j*0.8660254037844386); n++;
+                } else {
+                    if(abs(i)!=ring && abs(j)!=ring) continue;
+                    if(shape==kShapeDiamond) { pts[n].x=step*(i-j)*0.7071067811865475; pts[n].y=step*(i+j)*0.7071067811865475; }
+                    else { pts[n].x=step*i; pts[n].y=step*j; }
+                    n++;
+                }
+            }
+        }
+    }
+    qsort(pts,(size_t)n,sizeof(GridPt),grid_pt_cmp);
+    return n;
+}
+static void lay_grid_group(const HubGroup *g, int shape) {
+    if (!g || g->count<=0) return;
+    GridPt *pts=(GridPt*)malloc((size_t)g->count*sizeof(GridPt));
+    if (!pts) return;
+    int n=make_grid_points(pts,g->count,shape);
+    double ang=atan2(g->uy,g->ux), c=cos(ang), sn=sin(ang);
+    for (int k=0;k<g->count;k++) {
+        GridPt p=pts[(k<n)?k:(k%n)];
+        double x=p.x*HUB_SCALE, y=p.y*HUB_SCALE;
+        g_model->stars[g->stars[k]].x=clamp_coord(g->cx+x*c-y*sn);
+        g_model->stars[g->stars[k]].y=clamp_coord(g->cy+x*sn+y*c);
+    }
+    free(pts);
+}
+static void connect_grid_group(const HubGroup *g, int shape) {
+    double step=current_grid_step();
+    double lim=(shape==kShapeSnowflake ? step*1.10 : step*1.43)*HUB_SCALE, lim2=lim*lim;
+    for(int a=0;a<g->count;a++) for(int b=a+1;b<g->count;b++)
+        if(hub_dist2(g->stars[a],g->stars[b])<=lim2) add_edge(g->stars[a],g->stars[b]);
+}
+static int nearest_group_star(const HubGroup *a,const HubGroup *b) {
+    int best=a->stars[0]; double bd=1e300;
+    for(int i=0;i<a->count;i++) for(int j=0;j<b->count;j++) {
+        double d=hub_dist2(a->stars[i],b->stars[j]); if(d<bd){bd=d;best=a->stars[i];}
+    }
+    return best;
+}
+static void apply_clustered_hub(int reroll) {
+    (void)reroll;
+    if(!g_model || g_model->empire_count<1) return;
+    int *live=(int*)malloc((size_t)g_model->star_count*sizeof(int)); if(!live)return;
+    int live_n=0;
+    for(int i=0;i<g_model->star_count;i++) if(!g_model->stars[i].deleted && !(g_model->stars[i].flags&kHidden)) live[live_n++]=i;
+    int n_reg=g_model->empire_count, n_fe=g_hub_fallen;
+    if(n_fe<0)n_fe=0;if(n_fe>6)n_fe=6;
+    if(live_n<n_reg+n_fe+1){n_fe=live_n-n_reg-1;if(n_fe<0)n_fe=0;}
+    int k_outer=n_reg+n_fe;
+    int hub_n=(int)(live_n*(g_hub_ratio_pct/100.0)+0.5);
+    if(hub_n<1)hub_n=1;if(live_n-hub_n<k_outer)hub_n=live_n-k_outer;
+    if(hub_n<1){free(live);return;}
+    /* Keep input-star assignment deterministic, but shuffle the eligible stars. */
+    uint64_t rng=GetTickCount64(); if(!rng)rng=1;
+    for(int i=live_n-1;i>0;i--){int j=(int)(hub_next_u64(&rng)%(uint64_t)(i+1));int t=live[i];live[i]=live[j];live[j]=t;}
+    HubGroup *groups=(HubGroup*)calloc((size_t)(k_outer+1),sizeof(HubGroup)); if(!groups){free(live);return;}
+    groups[0].stars=live;groups[0].count=hub_n;groups[0].cx=groups[0].cy=0;groups[0].is_hub=1;
+    int rem=live_n-hub_n, offset=hub_n, base= k_outer?rem/k_outer:0, extra=k_outer?rem%k_outer:0;
+    const double r_hub_outer=(double)g_hub_ring_spacing*HUB_SCALE;
+    const double r_hub_inner=(double)(g_hub_ring_spacing-50)*HUB_SCALE;
+    const double r_outer=(double)g_hub_cluster_distance*HUB_SCALE, r_fe=(double)(g_hub_cluster_distance+40)*HUB_SCALE;
+    for(int c=0;c<k_outer;c++) {
+        HubGroup *g=&groups[c+1];g->stars=live+offset;g->count=base+(c<extra);offset+=g->count;
+        int fe=c>=n_reg, fi=c-n_reg; double radius=fe?r_fe:r_outer;
+        double angle;
+        if(!fe) angle=2.0*kPi*(double)c/(double)n_reg-kPi/2.0;
+        else angle=2.0*kPi*((double)fi+0.5)/(double)(n_fe?n_fe:1)-kPi/2.0+ kPi/(double)(n_reg?n_reg:1);
+        g->ux=cos(angle);g->uy=sin(angle);g->cx=radius*g->ux;g->cy=radius*g->uy;g->radius=0;
+    }
+    /* One or two hub rings, safely away from the origin. */
+    int inner_n=hub_n/2, outer_n=hub_n-inner_n;
+    if(inner_n<0)inner_n=0;
+    for(int k=0;k<hub_n;k++) {
+        double r=(k<inner_n)?r_hub_inner:r_hub_outer;
+        int ring_n=(k<inner_n)?inner_n:outer_n; int ring_k=(k<inner_n)?k:(k-inner_n);
+        double a=2.0*kPi*(double)ring_k/(double)(ring_n>0?ring_n:1);
+        g_model->stars[live[k]].x=clamp_coord(r*cos(a));g_model->stars[live[k]].y=clamp_coord(r*sin(a));
+    }
+    /* Circular ring edges and radial spokes between rings. */
+    if(inner_n>1) for(int i=0;i<inner_n;i++) add_edge(live[i],live[(i+1)%inner_n]);
+    if(outer_n>1) for(int i=inner_n;i<hub_n;i++) add_edge(live[i],live[inner_n+(i-inner_n+1)%outer_n]);
+    if(inner_n>0 && outer_n>0) for(int i=0;i<inner_n;i++) add_edge(live[i],live[inner_n+(int)((double)i*outer_n/inner_n)%outer_n]);
+    for(int c=0;c<k_outer;c++) lay_grid_group(&groups[c+1],g_hub_shape);
+    for(int c=0;c<n_reg;c++) g_model->empires[c].home=groups[c+1].stars[0];
+    g_hub_fe_count=n_fe;
+    for(int j=0;j<n_fe;j++)g_hub_fe_stars[j]=groups[1+n_reg+j].stars[0];
+    g_model->edge_count=0;
+    /* Ring links are rebuilt after clearing lanes. */
+    if(inner_n>1) for(int i=0;i<inner_n;i++) add_edge(live[i],live[(i+1)%inner_n]);
+    if(outer_n>1) for(int i=inner_n;i<hub_n;i++) add_edge(live[i],live[inner_n+(i-inner_n+1)%outer_n]);
+    if(inner_n>0 && outer_n>0) for(int i=0;i<inner_n;i++) add_edge(live[i],live[inner_n+(int)((double)i*outer_n/inner_n)%outer_n]);
+    for(int c=0;c<k_outer;c++) connect_grid_group(&groups[c+1],g_hub_shape);
+    /* One cluster chokepoint to the nearest hub-ring star only. */
+    HubGroup hub_group; memset(&hub_group,0,sizeof(hub_group)); hub_group.stars=live; hub_group.count=hub_n;
+    for(int c=0;c<k_outer;c++) connect_closest_pair(&groups[c+1],&hub_group);
+    if(g_hub_bridges && k_outer>1) for(int c=0;c<k_outer;c++) connect_closest_pair(&groups[c+1],&groups[1+(c+1)%k_outer]);
+    g_hub_applied=1;g_have_bounds=0;g_zoom=1.0;g_pan_x=g_pan_y=0;clear_lane_drag();g_drag_star=-1;
+    free(groups);free(live);
 }
 
 static void layout_fit(const RECT *map, double *min_x, double *min_y, double *scale, double *origin_x,
@@ -487,6 +991,43 @@ static void layout_window(int width, int height) {
     g_empire_btn.right = right - mode_gap;
     g_empire_btn.top = top;
     g_empire_btn.bottom = top + 32;
+
+    int hdr_top = 7;
+    int hdr_h = 28;
+    int hdr_gap = 6;
+    int hdr_right = width - 16;
+    int gen_w = 108, shape_w = 100, ratio_w = 70, bridge_w = 88, fe_w = 54, grid_w = 72, ring_w=92, dist_w=92;
+    g_hub_gen_btn.left = hdr_right - gen_w;
+    g_hub_gen_btn.right = hdr_right;
+    g_hub_gen_btn.top = hdr_top;
+    g_hub_gen_btn.bottom = hdr_top + hdr_h;
+    hdr_right = g_hub_gen_btn.left - hdr_gap;
+    g_hub_shape_btn.left = hdr_right - shape_w;
+    g_hub_shape_btn.right = hdr_right;
+    g_hub_shape_btn.top = hdr_top;
+    g_hub_shape_btn.bottom = hdr_top + hdr_h;
+    hdr_right = g_hub_shape_btn.left - hdr_gap;
+    g_hub_ratio_btn.left = hdr_right - ratio_w;
+    g_hub_ratio_btn.right = hdr_right;
+    g_hub_ratio_btn.top = hdr_top;
+    g_hub_ratio_btn.bottom = hdr_top + hdr_h;
+    hdr_right = g_hub_ratio_btn.left - hdr_gap;
+    g_hub_bridge_btn.left = hdr_right - bridge_w;
+    g_hub_bridge_btn.right = hdr_right;
+    g_hub_bridge_btn.top = hdr_top;
+    g_hub_bridge_btn.bottom = hdr_top + hdr_h;
+    hdr_right = g_hub_bridge_btn.left - hdr_gap;
+    g_hub_fe_btn.left = hdr_right - fe_w;
+    g_hub_fe_btn.right = hdr_right;
+    g_hub_fe_btn.top = hdr_top;
+    g_hub_fe_btn.bottom = hdr_top + hdr_h;
+    hdr_right = g_hub_fe_btn.left - hdr_gap;
+    g_hub_grid_btn.left = hdr_right - grid_w; g_hub_grid_btn.right = hdr_right;
+    g_hub_grid_btn.top = hdr_top; g_hub_grid_btn.bottom = hdr_top + hdr_h;
+    hdr_right = g_hub_grid_btn.left - hdr_gap;
+    g_hub_ring_btn.left=hdr_right-ring_w; g_hub_ring_btn.right=hdr_right; g_hub_ring_btn.top=hdr_top; g_hub_ring_btn.bottom=hdr_top+hdr_h;
+    hdr_right=g_hub_ring_btn.left-hdr_gap;
+    g_hub_dist_btn.left=hdr_right-dist_w; g_hub_dist_btn.right=hdr_right; g_hub_dist_btn.top=hdr_top; g_hub_dist_btn.bottom=hdr_top+hdr_h;
 }
 
 static COLORREF empire_color(int index) {
@@ -623,6 +1164,28 @@ static void paint_all(HDC dc, int width, int height) {
             TextOutA(dc, (int)sx - size.cx / 2, (int)sy - size.cy / 2, number, (int)strlen(number));
         }
     }
+    for (int f = 0; f < g_hub_fe_count; f++) {
+        int fi = g_hub_fe_stars[f];
+        if (fi < 0 || fi >= g_model->star_count || g_model->stars[fi].deleted ||
+            (g_model->stars[fi].flags & kHidden)) {
+            continue;
+        }
+        double fx, fy;
+        point_for(g_model->stars[fi].x, g_model->stars[fi].y, &fx, &fy);
+        HPEN fe_pen = CreatePen(PS_SOLID, 2, RGB(184, 138, 240));
+        HPEN old_pen = (HPEN)SelectObject(dc, fe_pen);
+        HBRUSH old_null = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Ellipse(dc, (int)fx - 10, (int)fy - 10, (int)fx + 10, (int)fy + 10);
+        SelectObject(dc, old_null);
+        SelectObject(dc, old_pen);
+        DeleteObject(fe_pen);
+        char tag[16];
+        snprintf(tag, sizeof(tag), "F%d", f + 1);
+        SetTextColor(dc, RGB(184, 138, 240));
+        SIZE tsz;
+        GetTextExtentPoint32A(dc, tag, (int)strlen(tag), &tsz);
+        TextOutA(dc, (int)fx - tsz.cx / 2, (int)fy - 24, tag, (int)strlen(tag));
+    }
     SelectObject(dc, GetStockObject(NULL_PEN));
     DeleteObject(lane);
     RestoreDC(dc, saved);
@@ -648,6 +1211,23 @@ static void paint_all(HDC dc, int width, int height) {
         TextOutA(dc, row.left + 30, row.top + 8, line, (int)strlen(line));
     }
     RestoreDC(dc, saved);
+
+    char shape_label[32], ratio_label[32], bridge_label[32], fe_label[32], grid_label[32], ring_label[32], dist_label[32];
+    snprintf(shape_label, sizeof(shape_label), "Shape: %s", g_hub_shape == kShapeSquare ? "Square" : (g_hub_shape == kShapeDiamond ? "Diamond" : "Snowflake"));
+    snprintf(ratio_label, sizeof(ratio_label), "Hub: %d%%", g_hub_ratio_pct);
+    snprintf(bridge_label, sizeof(bridge_label), "Bridges: %s", g_hub_bridges ? "On" : "Off");
+    snprintf(fe_label, sizeof(fe_label), "FE: %d", g_hub_fallen);
+    snprintf(grid_label,sizeof(grid_label),"Grid: %.0f",current_grid_step());
+    snprintf(ring_label,sizeof(ring_label),"Ring: %d",g_hub_ring_spacing);
+    snprintf(dist_label,sizeof(dist_label),"Cluster: %d",g_hub_cluster_distance);
+    draw_button(dc, &g_hub_fe_btn, fe_label, g_hub_fallen > 0 ? 1 : 0);
+    draw_button(dc, &g_hub_bridge_btn, bridge_label, g_hub_bridges ? 1 : 0);
+    draw_button(dc, &g_hub_ratio_btn, ratio_label, 0);
+    draw_button(dc, &g_hub_shape_btn, shape_label, 0);
+    draw_button(dc, &g_hub_gen_btn, "Cluster Hub", g_hub_applied ? 1 : 0);
+    draw_button(dc, &g_hub_grid_btn, grid_label, 0);
+    draw_button(dc,&g_hub_ring_btn,ring_label,0);
+    draw_button(dc,&g_hub_dist_btn,dist_label,0);
 
     draw_button(dc, &g_empire_btn, "Move empires", (!g_lane_mode && !g_star_mode) ? 1 : 0);
     draw_button(dc, &g_lane_btn, "Edit lanes", g_lane_mode ? 1 : 0);
@@ -875,17 +1455,67 @@ static LRESULT CALLBACK map_wndproc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SETCURSOR:
         SetCursor(LoadCursor(NULL, IDC_ARROW));
         return TRUE;
-    case WM_LBUTTONDOWN:
-        if (point_in(&g_done_btn, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
+    case WM_LBUTTONDOWN: {
+        int mx = (int)(short)LOWORD(lp);
+        int my = (int)(short)HIWORD(lp);
+        if (point_in(&g_hub_grid_btn, mx, my)) {
+            g_hub_grid=(g_hub_grid+1)%3; if (g_hub_applied) apply_clustered_hub(0); redraw(window); return 0;
+        }
+        if(point_in(&g_hub_ring_btn,mx,my)){
+            g_hub_ring_spacing=(g_hub_ring_spacing==100)?120:(g_hub_ring_spacing==120?140:100);
+            if(g_hub_applied) apply_clustered_hub(0); redraw(window); return 0;
+        }
+        if(point_in(&g_hub_dist_btn,mx,my)){
+            g_hub_cluster_distance=(g_hub_cluster_distance==210)?230:(g_hub_cluster_distance==230?250:210);
+            if(g_hub_applied) apply_clustered_hub(0); redraw(window); return 0;
+        }
+        if (point_in(&g_hub_gen_btn, mx, my)) {
+            apply_clustered_hub(1);
+            redraw(window);
+            return 0;
+        }
+        if (point_in(&g_hub_shape_btn, mx, my)) {
+            g_hub_shape = (g_hub_shape + 1) % 3;
+            if (g_hub_applied) {
+                apply_clustered_hub(0);
+            }
+            redraw(window);
+            return 0;
+        }
+        if (point_in(&g_hub_ratio_btn, mx, my)) {
+            g_hub_ratio_pct = (g_hub_ratio_pct == 15) ? 20 : ((g_hub_ratio_pct == 20) ? 25 : 15);
+            if (g_hub_applied) {
+                apply_clustered_hub(0);
+            }
+            redraw(window);
+            return 0;
+        }
+        if (point_in(&g_hub_bridge_btn, mx, my)) {
+            g_hub_bridges = !g_hub_bridges;
+            if (g_hub_applied) {
+                apply_clustered_hub(0);
+            }
+            redraw(window);
+            return 0;
+        }
+        if (point_in(&g_hub_fe_btn, mx, my)) {
+            g_hub_fallen = (g_hub_fallen + 1) % 7;
+            if (g_hub_applied) {
+                apply_clustered_hub(0);
+            }
+            redraw(window);
+            return 0;
+        }
+        if (point_in(&g_done_btn, mx, my)) {
             finish(0);
             return 0;
         }
-        if (point_in(&g_empire_btn, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
+        if (point_in(&g_empire_btn, mx, my)) {
             enter_empire_move();
             redraw(window);
             return 0;
         }
-        if (point_in(&g_lane_btn, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
+        if (point_in(&g_lane_btn, mx, my)) {
             g_lane_mode = 1;
             g_star_mode = 0;
             clear_lane_drag();
@@ -893,7 +1523,7 @@ static LRESULT CALLBACK map_wndproc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
             redraw(window);
             return 0;
         }
-        if (point_in(&g_star_btn, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
+        if (point_in(&g_star_btn, mx, my)) {
             g_star_mode = 1;
             g_lane_mode = 0;
             clear_lane_drag();
@@ -901,15 +1531,27 @@ static LRESULT CALLBACK map_wndproc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
             redraw(window);
             return 0;
         }
-        if (point_in(&g_legend_rect, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
-            on_legend(window, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
+        if (point_in(&g_legend_rect, mx, my)) {
+            on_legend(window, mx, my);
             return 0;
         }
-        map_mouse_down(window, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), 0);
+        map_mouse_down(window, mx, my, 0);
         return 0;
-    case WM_RBUTTONDOWN:
-        map_mouse_down(window, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), 1);
+    }
+    case WM_RBUTTONDOWN: {
+        int mx = (int)(short)LOWORD(lp);
+        int my = (int)(short)HIWORD(lp);
+        if (point_in(&g_hub_fe_btn, mx, my)) {
+            g_hub_fallen = (g_hub_fallen + 6) % 7;
+            if (g_hub_applied) {
+                apply_clustered_hub(0);
+            }
+            redraw(window);
+            return 0;
+        }
+        map_mouse_down(window, mx, my, 1);
         return 0;
+    }
     case WM_MOUSEMOVE:
         map_mouse_move(window, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
         return 0;
@@ -1086,6 +1728,8 @@ int startmap_show(MapModel *model) {
     g_legend_scroll = 0;
     g_tracking = 0;
     g_finished = 0;
+    g_hub_applied = 0;
+    g_hub_fe_count = 0;
     model->kept = 1;
 
     int owned_fallback = 0;
