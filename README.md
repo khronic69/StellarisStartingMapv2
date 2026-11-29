@@ -1,4 +1,5 @@
 # Starting Map
+MOD originally by https://github.com/UsaRandom/StellarisStartingMap only edited for self use and publish so author can incorporate if they wish
 
 When a new single-player galaxy is created, the map editor opens inside the Stellaris window, on the same screen. The game waits there. **Play** uses your edits. Closing the editor leaves the generated galaxy as it was.
 
