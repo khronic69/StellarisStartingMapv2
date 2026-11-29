@@ -320,7 +320,7 @@ static void apply_lanes(uint32_t *ids, int system_count, const MapEdge *list, in
             if (lane_has(right, left_id)) remove(right, &left_id);
             if (lane_has(left, right_id) || lane_has(right, left_id)) {
                 log_fmt("start lane remove missed %d %d", from, to, 0);
-            } else {
+            } else if (count <= 32) {
                 log_fmt("start lane remove %d %d", from, to, 0);
             }
         } else {
@@ -328,7 +328,7 @@ static void apply_lanes(uint32_t *ids, int system_count, const MapEdge *list, in
             if (!lane_has(right, left_id)) add(right, left);
             if (!lane_has(left, right_id) || !lane_has(right, left_id)) {
                 log_fmt("start lane missing %d %d", from, to, 0);
-            } else {
+            } else if (count <= 32) {
                 log_fmt("start lane add %d %d", from, to, 0);
             }
         }
@@ -374,6 +374,40 @@ static void drop_star_lanes(void *object) {
         uint32_t right_id = *(uint32_t *)((uint8_t *)right + g_bind.object_id);
         if (lane_has(object, right_id)) remove(object, &right_id);
         if (lane_has(right, left_id)) remove(right, &left_id);
+    }
+}
+
+// Moving a star leaves the saved lane length stale. Drop the lane and add it back.
+static void refresh_star_lanes(void *object) {
+    int32_t lanes = *(int32_t *)((uint8_t *)object + g_bind.hyperlanes + g_bind.array_count);
+    uint8_t *data = *(uint8_t **)((uint8_t *)object + g_bind.hyperlanes + g_bind.array_data);
+    if (!plausible(data) || lanes <= 0) {
+        return;
+    }
+    if (lanes > 64) {
+        lanes = 64;
+    }
+    uint32_t others[64];
+    int count = 0;
+    for (int lane = 0; lane < lanes; lane++) {
+        uint32_t other = *(uint32_t *)(data + (size_t)lane * (size_t)g_bind.lane_stride + (size_t)g_bind.lane_other);
+        if (other != 0) {
+            others[count++] = other;
+        }
+    }
+    AddLaneFn add = (AddLaneFn)g_bind.add_hyperlane;
+    RemoveLaneFn remove = (RemoveLaneFn)g_bind.remove_hyperlane;
+    uint32_t left_id = *(uint32_t *)((uint8_t *)object + g_bind.object_id);
+    for (int lane = 0; lane < count; lane++) {
+        void *right = galactic_from_id(others[lane]);
+        if (!right || right == object) {
+            continue;
+        }
+        uint32_t right_id = *(uint32_t *)((uint8_t *)right + g_bind.object_id);
+        if (lane_has(object, right_id)) remove(object, &right_id);
+        if (lane_has(right, left_id)) remove(right, &left_id);
+        add(object, right);
+        add(right, object);
     }
 }
 
@@ -583,14 +617,33 @@ static int create_added_star(void *game, int64_t x, int64_t y) {
     return append_system_id(game, id);
 }
 
-static int edge_same(const MapEdge *list, int count, int from, int to) {
+static int edge_cmp(const void *va, const void *vb) {
+    const MapEdge *a = (const MapEdge *)va;
+    const MapEdge *b = (const MapEdge *)vb;
+    if (a->from != b->from) {
+        return a->from < b->from ? -1 : 1;
+    }
+    if (a->to != b->to) {
+        return a->to < b->to ? -1 : 1;
+    }
+    return 0;
+}
+
+static int edge_same(const MapEdge *sorted, int count, int from, int to) {
     if (from > to) {
         int swap = from;
         from = to;
         to = swap;
     }
-    for (int i = 0; i < count; i++) {
-        if (list[i].from == from && list[i].to == to) {
+    int lo = 0;
+    int hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (sorted[mid].from < from || (sorted[mid].from == from && sorted[mid].to < to)) {
+            lo = mid + 1;
+        } else if (sorted[mid].from > from || sorted[mid].to > to) {
+            hi = mid;
+        } else {
             return 1;
         }
     }
@@ -714,17 +767,7 @@ static void offer_map(int *homes, int empire_count) {
         return;
     }
     if (model.edge_count > 1) {
-        for (int i = 0; i < model.edge_count; i++) {
-            for (int j = i + 1; j < model.edge_count; j++) {
-                int less = model.edges[j].from < model.edges[i].from ||
-                           (model.edges[j].from == model.edges[i].from && model.edges[j].to < model.edges[i].to);
-                if (less) {
-                    MapEdge swap = model.edges[i];
-                    model.edges[i] = model.edges[j];
-                    model.edges[j] = swap;
-                }
-            }
-        }
+        qsort(model.edges, (size_t)model.edge_count, sizeof(MapEdge), edge_cmp);
         int unique = 1;
         for (int i = 1; i < model.edge_count; i++) {
             if (model.edges[i].from == model.edges[unique - 1].from &&
@@ -790,9 +833,37 @@ static void offer_map(int *homes, int empire_count) {
             place[index] = index < model.base_count ? index : -1;
         }
     }
-    if (moved) {
+    int have_coord = (g_bind.coord_at >= 0x100 && g_bind.coord_at <= 0x800) ||
+                     (g_bind.coord_slot >= 8 && (g_bind.coord_slot % 8) == 0);
+    int can_move = have_coord && g_bind.have_lanes;
+    int *moved_stars = moved ? (int *)malloc((size_t)model.base_count * sizeof(int)) : NULL;
+    int moved_count = 0;
+    if (moved && (!can_move || !moved_stars)) {
         log_line("start star move stayed off");
+    } else if (moved) {
+        for (int index = 0; index < model.base_count && index < model.star_count; index++) {
+            if (model.stars[index].deleted || model.stars[index].added) {
+                continue;
+            }
+            int64_t nx = (int64_t)round_ll(model.stars[index].x);
+            int64_t ny = (int64_t)round_ll(model.stars[index].y);
+            if (nx == (int64_t)round_ll(model.stars[index].ox) &&
+                ny == (int64_t)round_ll(model.stars[index].oy)) {
+                continue;
+            }
+            void *object = plausible(ids) ? galactic_from_id(ids[index]) : NULL;
+            if (!object) {
+                log_line("start star move skipped");
+                continue;
+            }
+            write_coord(object, nx, ny);
+            moved_stars[moved_count++] = index;
+            if (moved <= 32) {
+                log_fmt("start star move %d", index, 0, 0);
+            }
+        }
     }
+    int added_count = 0;
     if (added && (!g_bind.have_create || !place)) {
         log_line("start star add stayed off");
     } else if (added && !copy_star_class(game)) {
@@ -809,8 +880,22 @@ static void offer_map(int *homes, int empire_count) {
                 continue;
             }
             place[index] = slot;
-            log_fmt("start star add %d", slot, 0, 0);
+            added_count++;
+            if (added <= 32) {
+                log_fmt("start star add %d", slot, 0, 0);
+            }
         }
+    }
+
+    if (model.edge_count > 1) {
+        for (int i = 0; i < model.edge_count; i++) {
+            if (model.edges[i].from > model.edges[i].to) {
+                int swap = model.edges[i].from;
+                model.edges[i].from = model.edges[i].to;
+                model.edges[i].to = swap;
+            }
+        }
+        qsort(model.edges, (size_t)model.edge_count, sizeof(MapEdge), edge_cmp);
     }
 
     MapEdge *lane_add = NULL;
@@ -873,6 +958,21 @@ static void offer_map(int *homes, int empire_count) {
         apply_lanes(ids, system_count, lane_remove, remove_count, 1);
         apply_lanes(ids, system_count, lane_add, add_count, 0);
         log_fmt("start lanes %d added %d removed", add_count, remove_count, 0);
+    }
+    if (moved_count > 0 && g_bind.have_lanes) {
+        ids = *(uint32_t **)((uint8_t *)game + g_bind.system_array + g_bind.array_data);
+        system_count = *(int32_t *)((uint8_t *)game + g_bind.system_array + g_bind.array_count);
+        for (int i = 0; i < moved_count; i++) {
+            int idx = moved_stars[i];
+            if (!plausible(ids) || idx < 0 || idx >= system_count ||
+                (idx < model.star_count && model.stars[idx].deleted)) {
+                continue;
+            }
+            void *object = galactic_from_id(ids[idx]);
+            if (object) {
+                refresh_star_lanes(object);
+            }
+        }
     }
 
     int *doomed = (int *)calloc((size_t)model.base_count, sizeof(int));
@@ -954,9 +1054,13 @@ static void offer_map(int *homes, int empire_count) {
         homes[index] = mapped;
         changed++;
     }
-    if (!changed && !add_count && !remove_count && !deleted_count && !moved && !added) {
+    if (moved_count || added_count || deleted_count) {
+        log_fmt("start stars %d moved %d added %d deleted", moved_count, added_count, deleted_count);
+    }
+    if (!changed && !add_count && !remove_count && !deleted_count && !moved_count && !added_count) {
         log_line("start pick kept original");
     }
+    free(moved_stars);
     free(lane_add);
     free(lane_remove);
     free(doomed);
